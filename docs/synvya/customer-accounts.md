@@ -382,3 +382,17 @@ The merchant comes from the approved list, by the session's origin on the grant 
 **`sent_by`.** On a team grant, `commerce_envelope` encrypts an envelope only if its content, the payload as JSON, holds `extensions["openmarkets:sent_by"].pubkey` equal to the member's personal key in lowercase hex. A missing, malformed or different value is refused. Personal grants (the orders app) do not check it.
 
 **Revocation.** Removing a member, making a member a `viewer`, or the member deleting their account revokes their grants on the team key at once (the RPC cache and the signer are told, as in §7). Deleting an account is never refused: if the person was the last `admin`, the team is left with no admin until the admin route restores one.
+
+## 16. A buyer team's inbox relays
+
+A buyer team's key publishes a `kind:10050` (NIP-17 inbox relays), so a store's reply to the team goes where the team reads. Open Markets sends a reply to the recipient's `kind:10050` ([inbound-messages.md](https://github.com/Synvya/docs/blob/main/01-core-platform/architecture/inbound-messages.md) §4.9, stage 136 of todo-stores.md). Keycast publishes it because Keycast holds the team key; no grant gains the right to sign it, so no member's app can move the team's inbox.
+
+**When.** When a team is made (`make_team`: the customer route and the admin route), with the key still in memory, and by a sweep at start that publishes for every customer-tenant team whose published list differs from the configured one. A team made before this section gets its event from the first sweep. A changed list reaches every team at the next start.
+
+**The event.** `kind:10050`, content empty, one `["relay", <url>]` tag per entry of `CUSTOMER_TEAM_INBOX_RELAYS`, signed by the team key. It is replaceable, so a republish replaces it.
+
+**Two lists.** `CUSTOMER_TEAM_INBOX_RELAYS` is what the event names: the relay URLs a buyer app and a store's server can reach. The event is published to `BUNKER_RELAYS`, the relays Keycast itself can reach. They differ on a local stack (`ws://relay.local.synvya.com:7777` named, `ws://host.docker.internal:7777` reached); on staging and production they are the same relays. Unset, Keycast publishes nothing and the sweep does nothing.
+
+**The record.** `customer_team_inbox` (`stored_key_id` primary key, `relays` as published, comma-joined, `event_id`, `published_at`). A team whose row holds the configured list is skipped, so the sweep decrypts a team key only when the list changed or the team has never been published. Migration `20261124000000_add_customer_team_inbox.sql`; code `api/src/team_inbox.rs`.
+
+**Failure.** Publishing is best effort and never fails the team's creation. A publish that no relay accepts writes no row, so the next start tries again, and a warning names the team key.

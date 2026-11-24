@@ -236,6 +236,12 @@ async fn make_team(
         with_admin = first_admin.is_some(),
         "Buyer team created"
     );
+    // The team's inbox relays, while its key is still in memory (customer-accounts.md §16).
+    let pool = auth_state.state.db.clone();
+    let stored_key_id = team.stored_key_id;
+    tokio::spawn(async move {
+        crate::team_inbox::publish_for_team(&pool, stored_key_id, &keys).await;
+    });
     Ok(team)
 }
 

@@ -77,6 +77,9 @@ services:
       ALLOWED_TENANT_DOMAINS: ${ALLOWED_TENANT_DOMAINS:?error}
       # Hostname of the customer tenant; customer accounts are off when empty
       CUSTOMER_TENANT_DOMAIN: ${CUSTOMER_TENANT_DOMAIN:-}
+      # The relays a buyer team's kind:10050 names; empty publishes nothing
+      # (docs/synvya/customer-accounts.md §16)
+      CUSTOMER_TEAM_INBOX_RELAYS: ${CUSTOMER_TEAM_INBOX_RELAYS:-}
       # Origins whose sessions may have the staff challenge signed with the
       # person's key. https only, unless ALLOW_LOCALHOST_ORIGINS=true (staging), which
       # admits a local http host. Empty signs nothing (docs/synvya/staff-challenge.md)

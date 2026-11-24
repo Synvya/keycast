@@ -582,11 +582,21 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
     tracing::info!("✔︎ Tenant cache initialized (preload deferred)");
 
     // Customer accounts live in their own tenant, created here rather than by a request
-    match keycast_api::api::tenant::ensure_customer_tenant(&database.pool).await {
-        Ok(Some(tenant)) => tracing::info!("✔︎ Customer tenant ready (id {})", tenant.id),
-        Ok(None) => tracing::info!("CUSTOMER_TENANT_DOMAIN not set; customer accounts are off"),
-        Err(e) => tracing::error!("Failed to create the customer tenant: {}", e),
-    }
+    let customer_tenant_id =
+        match keycast_api::api::tenant::ensure_customer_tenant(&database.pool).await {
+            Ok(Some(tenant)) => {
+                tracing::info!("✔︎ Customer tenant ready (id {})", tenant.id);
+                Some(tenant.id)
+            }
+            Ok(None) => {
+                tracing::info!("CUSTOMER_TENANT_DOMAIN not set; customer accounts are off");
+                None
+            }
+            Err(e) => {
+                tracing::error!("Failed to create the customer tenant: {}", e);
+                None
+            }
+        };
 
     // Create bcrypt queue for async password hashing during registration
     // Uses email verification latency as natural buffer for CPU-intensive work
@@ -630,6 +640,15 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
     keycast_api::state::KEYCAST_STATE
         .set(api_state.clone())
         .ok();
+
+    // Each buyer team's kind:10050, for teams whose published list is not the configured one
+    if let Some(tenant_id) = customer_tenant_id {
+        let _team_inbox_handle = keycast_api::team_inbox::spawn_sweep(
+            database.pool.clone(),
+            api_state.key_manager.clone(),
+            tenant_id,
+        );
+    }
 
     // Get API port (default 3000)
     let api_port = env::var("PORT")
