@@ -170,12 +170,32 @@ jobs:
             # Compose v2 enables it by default, but be explicit.
             export DOCKER_BUILDKIT=1
             export COMPOSE_DOCKER_CLI_BUILD=1
-            docker compose -f docker-compose.synvya.yml --env-file /opt/synvya/.env \
-              build --build-arg CARGO_BUILD_JOBS=2 postgres redis migrate keycast
-            docker compose -f docker-compose.synvya.yml --env-file /opt/synvya/.env \
-              up -d postgres redis migrate keycast
-            sleep 10
-            curl -f http://localhost:3000/health || exit 1
+            dc() { docker compose -f docker-compose.synvya.yml --env-file /opt/synvya/.env "$@"; }
+            dc build --build-arg CARGO_BUILD_JOBS=2 postgres redis migrate keycast
+            dc up -d postgres redis
+            # The migrations run before Keycast is recreated, so a failed one leaves the
+            # running Keycast serving on the old schema, and its output lands in this log.
+            echo "==> Migrations before the run (applied and pending)"
+            dc run --rm migrate sqlx migrate info --source /app/migrations || true
+            echo "==> Running the migrations"
+            if ! dc run --rm migrate; then
+              echo "::error::A migration failed; its name and the database error are above. Keycast was not recreated."
+              exit 1
+            fi
+            echo "==> Recreating Keycast"
+            dc up -d keycast
+            healthy=""
+            for _ in $(seq 1 12); do
+              if curl -sf http://localhost:3000/health >/dev/null; then healthy=1; break; fi
+              sleep 5
+            done
+            if [ -z "$healthy" ]; then
+              echo "::error::Keycast did not answer /health within 60 s."
+              dc ps -a
+              dc logs --no-color --tail=200 keycast
+              exit 1
+            fi
+            echo "==> Keycast is healthy"
 
   deploy-production:
     name: Deploy (Production)
@@ -216,12 +236,32 @@ jobs:
             # Compose v2 enables it by default, but be explicit.
             export DOCKER_BUILDKIT=1
             export COMPOSE_DOCKER_CLI_BUILD=1
-            docker compose -f docker-compose.synvya.yml --env-file /opt/synvya/.env \
-              build --build-arg CARGO_BUILD_JOBS=2 postgres redis migrate keycast
-            docker compose -f docker-compose.synvya.yml --env-file /opt/synvya/.env \
-              up -d postgres redis migrate keycast
-            sleep 10
-            curl -f http://localhost:3000/health || exit 1
+            dc() { docker compose -f docker-compose.synvya.yml --env-file /opt/synvya/.env "$@"; }
+            dc build --build-arg CARGO_BUILD_JOBS=2 postgres redis migrate keycast
+            dc up -d postgres redis
+            # The migrations run before Keycast is recreated, so a failed one leaves the
+            # running Keycast serving on the old schema, and its output lands in this log.
+            echo "==> Migrations before the run (applied and pending)"
+            dc run --rm migrate sqlx migrate info --source /app/migrations || true
+            echo "==> Running the migrations"
+            if ! dc run --rm migrate; then
+              echo "::error::A migration failed; its name and the database error are above. Keycast was not recreated."
+              exit 1
+            fi
+            echo "==> Recreating Keycast"
+            dc up -d keycast
+            healthy=""
+            for _ in $(seq 1 12); do
+              if curl -sf http://localhost:3000/health >/dev/null; then healthy=1; break; fi
+              sleep 5
+            done
+            if [ -z "$healthy" ]; then
+              echo "::error::Keycast did not answer /health within 60 s."
+              dc ps -a
+              dc logs --no-color --tail=200 keycast
+              exit 1
+            fi
+            echo "==> Keycast is healthy"
 
   # ── Step 3: Run QA suite on deployed instance ──────────────────────────
   qa-staging:
