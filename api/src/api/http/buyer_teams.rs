@@ -383,8 +383,12 @@ pub(super) async fn create_team_grant(
         _ => return Err(TeamGrantError::NotMember),
     };
 
-    let secret_pair = crate::state::get_secret_pool()
-        .map_err(|e| internal(&e))?
+    // The pool of the request's state, as the OAuth and bunker routes take it. The global
+    // `get_secret_pool()` holds the first state ever set, whose producer stops with the
+    // runtime that spawned it: every grant after that one answered "Secret pool exhausted".
+    let secret_pair = auth_state
+        .state
+        .secret_pool
         .get()
         .await
         .ok_or_else(|| TeamGrantError::Internal("Secret pool exhausted".to_string()))?;
