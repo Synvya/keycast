@@ -75,6 +75,9 @@ services:
 
   keycast:
     container_name: keycast-unified
+    # Synvya: Keycast drains for up to 15 s on SIGTERM (keycast/src/main.rs);
+    # docker's default 10 s kill would cut the drain short.
+    stop_grace_period: 30s
     build:
       context: .
     command: unified
