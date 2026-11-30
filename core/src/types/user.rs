@@ -49,6 +49,11 @@ pub struct TeamUser {
     /// The user's email, if any. Populated via LEFT JOIN on the `users` table.
     #[serde(default)]
     pub email: Option<String>,
+    /// The name the user chose to be shown to teammates, if any. Populated via
+    /// the same LEFT JOIN on `users` as `email`.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub display_name: Option<String>,
     /// The date and time the user was created
     pub created_at: DateTime<chrono::Utc>,
     /// The date and time the user was last updated
@@ -68,6 +73,10 @@ pub struct TeamUser {
 pub enum TeamUserRole {
     Admin,
     Member,
+    /// Buyer team (customer tenant): places orders as the team.
+    Orderer,
+    /// Buyer team (customer tenant): reads orders and invoices, places none.
+    Viewer,
 }
 
 impl TeamUserRole {
@@ -76,9 +85,19 @@ impl TeamUserRole {
         match self {
             TeamUserRole::Admin => "admin",
             TeamUserRole::Member => "member",
+            TeamUserRole::Orderer => "orderer",
+            TeamUserRole::Viewer => "viewer",
         }
     }
+
+    /// Whether an owner-tenant team may use this role. Orderer and viewer are buyer roles.
+    pub fn is_owner_team_role(&self) -> bool {
+        matches!(self, TeamUserRole::Admin | TeamUserRole::Member)
+    }
 }
+
+/// The roles of a buyer team, as stored. Spelled as the shared `BUYER_MEMBER_ROLES` set.
+pub const BUYER_TEAM_ROLES: [&str; 3] = ["admin", "orderer", "viewer"];
 
 impl User {
     pub async fn find_by_pubkey(
@@ -127,7 +146,7 @@ impl User {
 
         // Batch fetch all team_users for all teams
         let all_team_users = sqlx::query_as::<_, TeamUser>(
-            "SELECT tu.user_pubkey, tu.team_id, tu.role, u.email, tu.created_at, tu.updated_at
+            "SELECT tu.user_pubkey, tu.team_id, tu.role, u.email, u.display_name, tu.created_at, tu.updated_at
              FROM team_users tu
              LEFT JOIN users u ON u.pubkey = tu.user_pubkey
              WHERE tu.team_id = ANY($1)",

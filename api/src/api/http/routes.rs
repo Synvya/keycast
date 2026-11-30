@@ -9,8 +9,8 @@ use sqlx::PgPool;
 use std::sync::Arc;
 
 use crate::api::http::{
-    admin, atproto, atproto_oauth, auth, claim, headless, magic_link, metrics, nostr_rpc, oauth,
-    policies, teams,
+    admin, atproto, atproto_oauth, auth, buyer_teams, claim, confirmations, headless, magic_link,
+    metrics, nostr_rpc, oauth, policies, teams,
 };
 use crate::state::KeycastState;
 use axum::response::Json as AxumJson;
@@ -83,6 +83,56 @@ pub fn api_routes(
         .route(
             "/customer/authorizations/revoke",
             post(magic_link::revoke_customer_app),
+        )
+        // Whose session this is, for Synvya Server's buyer session.
+        .route("/customer/session", get(buyer_teams::customer_session))
+        // Buyer teams. Each path is also in `is_customer_route`; the generic /teams routes
+        // stay closed on the customer hostname.
+        .route(
+            "/customer/teams",
+            get(buyer_teams::list_my_teams).post(buyer_teams::create_my_team),
+        )
+        .route(
+            "/customer/teams/members",
+            get(buyer_teams::list_my_team_members),
+        )
+        .route("/customer/teams/invite", post(buyer_teams::invite_member))
+        .route(
+            "/customer/teams/accept",
+            post(buyer_teams::accept_team_invitation),
+        )
+        .route(
+            "/customer/teams/role",
+            post(buyer_teams::change_member_role),
+        )
+        .route("/customer/teams/remove", post(buyer_teams::remove_member))
+        .route(
+            "/customer/teams/invitations",
+            get(buyer_teams::list_team_invitations),
+        )
+        .route(
+            "/customer/teams/invitations/withdraw",
+            post(buyer_teams::withdraw_team_invitation),
+        )
+        // Synvya: the member confirms a team change that answered 428 (store API contract §14.5).
+        .route(
+            "/customer/confirmations/:token",
+            post(confirmations::confirm),
+        )
+        // Synvya: a new link for an expired confirmation (store API contract §14.5).
+        .route(
+            "/customer/confirmations/:token/renew",
+            post(confirmations::renew),
+        )
+        .route(
+            "/customer/teams/grant",
+            post(buyer_teams::grant_on_team_key),
+        )
+        // Synvya: the buyer's own display name, shown to teammates (display_name.rs)
+        .route(
+            "/customer/display-name",
+            get(super::display_name::get_customer_display_name)
+                .put(super::display_name::set_customer_display_name),
         )
         .layer(public_cors.clone())
         .with_state(auth_state.clone());
@@ -177,6 +227,25 @@ pub fn api_routes(
         .layer(auth_cors.clone())
         .with_state(auth_state.clone());
 
+    // Synvya: the staff challenge, signed with the person's key for a session
+    // whose origin is in STAFF_CHALLENGE_ORIGINS (staff_challenge.rs)
+    let staff_challenge_route = Router::new()
+        .route(
+            "/user/staff-challenge/sign",
+            post(super::staff_challenge::sign_staff_challenge),
+        )
+        .layer(auth_cors.clone())
+        .with_state(auth_state.clone());
+
+    // Synvya: the person's own display name, shown to teammates (display_name.rs)
+    let display_name_route = Router::new()
+        .route(
+            "/user/display-name",
+            get(super::display_name::get_display_name).put(super::display_name::set_display_name),
+        )
+        .layer(auth_cors.clone())
+        .with_state(pool.clone());
+
     // Change key route (needs AuthState for key_manager and auth_tx)
     let change_key_route = Router::new()
         .route("/user/change-key", post(auth::change_key))
@@ -255,6 +324,42 @@ pub fn api_routes(
                 .post(admin::add_customer_origin)
                 .delete(admin::remove_customer_origin),
         )
+        // Buyer teams in the customer tenant, for Synvya Server
+        .route(
+            "/admin/customer-teams",
+            get(buyer_teams::admin_list_customer_teams).post(buyer_teams::admin_create_team),
+        )
+        .route(
+            "/admin/customer-teams/:team_pubkey",
+            delete(buyer_teams::admin_delete_team),
+        )
+        .route(
+            "/admin/customer-teams/:team_pubkey/members",
+            get(buyer_teams::admin_list_team_members),
+        )
+        .route(
+            "/admin/customer-teams/:team_pubkey/admins",
+            post(buyer_teams::admin_add_team_admin),
+        )
+        .route(
+            "/admin/customer-teams/:team_pubkey/members/:member_pubkey",
+            delete(buyer_teams::admin_remove_team_member),
+        )
+        // The team change log and the signing log, for Synvya Server's account activity and
+        // support lookups
+        .route(
+            "/admin/customer-team-events",
+            get(buyer_teams::admin_list_team_events),
+        )
+        // Synvya: the owner tenant's team change log, for the store's staff records
+        .route(
+            "/admin/owner-team-events",
+            get(super::owner_team_events::list_events),
+        )
+        .route(
+            "/admin/customer-signing-activity/:event_id",
+            get(buyer_teams::admin_get_signing_activity),
+        )
         .layer(auth_cors.clone())
         .with_state(auth_state.clone());
 
@@ -324,6 +429,8 @@ pub fn api_routes(
         .merge(bunker_routes) // Has auth_cors (bunker creation)
         .merge(key_export_routes) // Has auth_cors (authenticated, needs cookies)
         .merge(change_key_route) // Has auth_cors (authenticated, needs cookies)
+        .merge(staff_challenge_route) // Has auth_cors (authenticated, needs cookies)
+        .merge(display_name_route) // Has auth_cors (authenticated, needs cookies)
         .merge(logout_route) // Has auth_cors (credentialed cookie logout)
         .merge(account_delete_route.layer(auth_cors.clone())) // Auth CORS - session cookie from the Synvya web apps; Bearer still accepted
         .merge(verify_email_route.layer(public_cors.clone())) // Public CORS - same-origin sets cookie, cross-origin uses Bearer

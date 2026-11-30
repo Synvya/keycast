@@ -693,6 +693,41 @@ impl UserRepository {
             .map_err(Into::into)
     }
 
+    /// The user's display name. `None` if the user does not exist in the tenant,
+    /// `Some(None)` if the user has none.
+    pub async fn get_display_name(
+        &self,
+        pubkey: &str,
+        tenant_id: i64,
+    ) -> Result<Option<Option<String>>, RepositoryError> {
+        sqlx::query_scalar("SELECT display_name FROM users WHERE pubkey = $1 AND tenant_id = $2")
+            .bind(pubkey)
+            .bind(tenant_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Set or clear (`None`) the user's display name. The caller validates the
+    /// value. Returns `false` if the user does not exist in the tenant.
+    pub async fn set_display_name(
+        &self,
+        pubkey: &str,
+        tenant_id: i64,
+        display_name: Option<&str>,
+    ) -> Result<bool, RepositoryError> {
+        let result = sqlx::query(
+            "UPDATE users SET display_name = $1, updated_at = $2 WHERE pubkey = $3 AND tenant_id = $4",
+        )
+        .bind(display_name)
+        .bind(Utc::now())
+        .bind(pubkey)
+        .bind(tenant_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Get user's email and verified status.
     /// Returns None if user doesn't exist, Some with nullable email/verified if user exists.
     pub async fn get_account_status(
@@ -1367,23 +1402,35 @@ impl UserRepository {
     /// 3. Deletes the user (cascades to personal_keys, oauth_authorizations, etc.)
     ///
     /// Returns information about what was deleted for logging.
+    ///
+    /// Synvya: before the memberships go, each owner-tenant team the person leaves gets an
+    /// `account_deleted` entry on its team change log (`owner_team_events`), in this transaction.
+    /// A customer account is deleted by `delete_customer_account`, which logs on the customer
+    /// tenant's log (`customer_team_events`) and writes a deletion notice.
     pub async fn delete_account(
         &self,
         pubkey: &str,
         tenant_id: i64,
     ) -> Result<DeleteAccountResult, RepositoryError> {
-        let tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin().await?;
+        super::record_account_deleted(&mut *tx, tenant_id, pubkey).await?;
         Self::delete_account_in(tx, pubkey, tenant_id).await
     }
 
     /// Delete a customer account, and in the same transaction record the notice that tells
     /// Synvya Server, so a notice exists if and only if the account is gone.
+    ///
+    /// Synvya: before the memberships go, each buyer team the person leaves gets an
+    /// `account_deleted` entry on its team change log (`customer_team_events`), in this
+    /// transaction.
     pub async fn delete_customer_account(
         &self,
         pubkey: &str,
         tenant_id: i64,
     ) -> Result<DeleteAccountResult, RepositoryError> {
         let mut tx = self.pool.begin().await?;
+
+        super::record_customer_account_deleted(&mut *tx, tenant_id, pubkey).await?;
 
         sqlx::query("INSERT INTO customer_deletion_notices (tenant_id, pubkey) VALUES ($1, $2)")
             .bind(tenant_id)
@@ -1425,12 +1472,17 @@ impl UserRepository {
                 .await?;
 
         // Get bunker pubkeys for signer daemon notification (before deletion)
-        let bunker_pubkeys: Vec<String> = sqlx::query_scalar(
+        let mut bunker_pubkeys: Vec<String> = sqlx::query_scalar(
             "SELECT bunker_public_key FROM oauth_authorizations WHERE user_pubkey = $1",
         )
         .bind(pubkey)
         .fetch_all(&mut *tx)
         .await?;
+
+        // Their grants on buyer team keys name them but are not theirs to cascade from. Deletion
+        // is never refused for being a team's last admin: the team is left with no admin.
+        bunker_pubkeys
+            .extend(super::buyer_team::revoke_grants_of_deleted_member(&mut tx, pubkey).await?);
 
         // 1. Remove from all teams (no CASCADE, would block user delete)
         sqlx::query("DELETE FROM team_users WHERE user_pubkey = $1")

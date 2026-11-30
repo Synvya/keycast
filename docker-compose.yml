@@ -75,6 +75,9 @@ services:
 
   keycast:
     container_name: keycast-unified
+    # Synvya: Keycast drains for up to 15 s on SIGTERM (keycast/src/main.rs);
+    # docker's default 10 s kill would cut the drain short.
+    stop_grace_period: 30s
     build:
       context: .
     command: unified
@@ -115,6 +118,18 @@ services:
       # b2b-auth.local.synvya.com in .env.local, and that name must also be in
       # ALLOWED_TENANT_DOMAINS. Empty turns customer accounts off.
       CUSTOMER_TENANT_DOMAIN: ${CUSTOMER_TENANT_DOMAIN:-}
+      # The relays a buyer team's kind:10050 names, published to BUNKER_RELAYS
+      # (docs/synvya/customer-accounts.md §16). Empty publishes nothing.
+      CUSTOMER_TEAM_INBOX_RELAYS: ${CUSTOMER_TEAM_INBOX_RELAYS:-}
+      # The per-email sign-in link limits. Unset keeps 60 s and 5 per hour;
+      # .env.local relaxes them, because local test buyers sign in again and
+      # again. Refused at startup when NODE_ENV is staging or production.
+      MAGIC_LINK_EMAIL_WINDOW_SECONDS: ${MAGIC_LINK_EMAIL_WINDOW_SECONDS:-}
+      MAGIC_LINK_EMAIL_HOURLY_LIMIT: ${MAGIC_LINK_EMAIL_HOURLY_LIMIT:-}
+      # Origins whose sessions may have the staff challenge signed with the
+      # person's key (docs/synvya/staff-challenge.md). .env.local lists the
+      # local account app. Empty signs nothing.
+      STAFF_CHALLENGE_ORIGINS: ${STAFF_CHALLENGE_ORIGINS:-}
       WEB_BUILD_DIR: /app/web
       SERVER_NSEC: ${SERVER_NSEC:?error}
       REDIS_URL: redis://redis:6379
@@ -146,7 +161,7 @@ services:
       # `https://admin.synvya.com` wins and a freshly-claimed local admin
       # gets sent to production. Prod values come from
       # keycast/scripts/load-secrets.sh.
-      ADMIN_BASE_URL: ${ADMIN_BASE_URL:-http://admin.local.synvya.com:5175}
+      ADMIN_BASE_URL: ${ADMIN_BASE_URL:-http://admin.local.synvya.com:5275}
       # DISABLE_EMAILS: ${DISABLE_EMAILS:-}
       # Server configuration
       PORT: ${PORT:-3000}

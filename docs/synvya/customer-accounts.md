@@ -75,7 +75,7 @@ The token is `generate_secure_token` (64 alphanumeric characters). Only its hash
 
 1. **Customer hostname only.** Elsewhere it is 404, or owners could sign in without their password.
 2. **The app must be on the approved list.** The origin of `app_url` (scheme, host, port; any path is fine) must be a row in `customer_app_origins` (§10). Otherwise 400 and no email. The row also gives the merchant name the email uses.
-3. **Throttles** (`api/src/rate_limit.rs`, Redis `incr_with_ttl`): one link per email per purpose per minute, five per email per hour, and `RATE_LIMIT_IP_PER_HOUR` per IP (default 60). The client IP is the last `X-Forwarded-For` entry, the one the load balancer appends; without that header the IP limit does not apply. A throttled request still answers `{ "success": true }` and sends nothing.
+3. **Throttles** (`api/src/rate_limit.rs`, Redis `incr_with_ttl`): one link per email per purpose per minute, five per email per hour, and `RATE_LIMIT_IP_PER_HOUR` per IP (default 60). A local stack may relax the two per-email limits with `MAGIC_LINK_EMAIL_WINDOW_SECONDS` and `MAGIC_LINK_EMAIL_HOURLY_LIMIT` (0 seconds turns the window off); a looser value than the default refuses to start when `NODE_ENV` is `staging` or `production`. The client IP is the last `X-Forwarded-For` entry, the one the load balancer appends; without that header the IP limit does not apply. A throttled request still answers `{ "success": true }` and sends nothing.
 4. Store the token and send the email in the background, so timing does not reveal whether an email went out.
 5. **Create nothing.** The account is created when the link is clicked.
 
@@ -98,7 +98,7 @@ The orders app's landing page reads `token` from its URL and posts it. POST only
 }
 ```
 
-`client_id`, `redirect_uri` and `scope` come together or not at all. `merchant_pubkey` is optional: Keycast takes the merchant from the approved list (§10), and a different one is refused. Together they are the **grant**: permission for this app to place orders for the customer.
+`client_id`, `redirect_uri` and `scope` come together or not at all. `merchant_pubkey` must be on the origin's merchant list (§10), and may be left out only when that list has one merchant. Together they are the **grant**: permission for this app to place orders for the customer.
 
 1. Consume the token for this tenant. Unknown, used, expired and other-tenant tokens all get the same 400.
 2. **New email:** create the user (verified, no password) and a key. If `local_key` is a valid secret key, store it as the key instead (the Synvya Diners claim case). **Existing email:** use the existing key and ignore `local_key`. A key is never replaced.
@@ -187,42 +187,57 @@ Restaurant-owner deletion (`/user/account`) is unchanged. Customers do not use i
 
 Each merchant's orders app is its own origin with its own authorization on the customer's key. The same email at two merchants is one user, one key, two authorizations.
 
-**The list** — `customer_app_origins`, read at request time, so adding a merchant needs no deploy:
+**The list** — `customer_app_origins`, one row per origin, and `customer_app_origin_merchants`, the merchants each origin sells for (BY-15: Synvya's multi-store site is one origin with many merchants). Both are read at request time, so adding an origin or a merchant needs no deploy:
 
 ```sql
 CREATE TABLE customer_app_origins (
     id             BIGSERIAL PRIMARY KEY,
     tenant_id      BIGINT NOT NULL,
     origin         TEXT NOT NULL,         -- https://orders.example.com, no path
-    merchant_name  TEXT NOT NULL,         -- shown to customers: "Sign in to Example Coffee"
-    merchant_pubkey CHAR(64) NOT NULL,    -- #102: the merchant this app sells for
+    merchant_name  TEXT NOT NULL,         -- the origin's own name, in the email: "Sign in to Example Coffee"
     created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (tenant_id, origin)
+    UNIQUE (tenant_id, origin),
+    UNIQUE (id, tenant_id)
+);
+
+CREATE TABLE customer_app_origin_merchants (
+    id              BIGSERIAL PRIMARY KEY,
+    origin_id       BIGINT NOT NULL,
+    tenant_id       BIGINT NOT NULL,      -- must match the origin's: composite foreign key
+    merchant_pubkey CHAR(64) NOT NULL,    -- hex
+    merchant_name   TEXT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (origin_id, merchant_pubkey),
+    FOREIGN KEY (origin_id, tenant_id) REFERENCES customer_app_origins (id, tenant_id) ON DELETE CASCADE
 );
 ```
+
+Migration `20261116000100_add_customer_app_origin_merchants.sql` made the second table and dropped `customer_app_origins.merchant_pubkey`. It carries no data: no origin had been approved in any environment, and the migration refuses to run if `customer_app_origins` holds a row, rather than drop a merchant binding.
 
 **Admin routes**, on the owner hostname with a full admin session (the customer hostname has no admin routes):
 
 | Route | Does |
 |---|---|
-| `GET /api/admin/customer-origins` | List the approved orders apps |
-| `POST /api/admin/customer-origins` | Add one: `{ "origin", "merchant_name", "merchant_pubkey" }`. `origin` is https with no path |
-| `DELETE /api/admin/customer-origins` | Remove one: `{ "origin" }`. New sign-ins stop; existing authorizations keep working until revoked |
+| `GET /api/admin/customer-origins` | List the approved origins: `[{ origin, merchant_name, merchant_pubkey, merchants: [{ merchant_pubkey, merchant_name, created_at }], created_at }]`. `merchant_pubkey` is the merchant when the list has one, otherwise null |
+| `POST /api/admin/customer-origins` | Put a merchant on an origin's list, approving the origin if it is new: `{ "origin", "merchant_name", "merchant_pubkey", "origin_name"? }`. `origin` is https with no path. Merchants already listed stay; a listed merchant posted again gets the new name. `origin_name` sets the origin's own name; without it, the name follows `merchant_name` while the origin has one merchant. Answers the origin as `GET` lists it |
+| `DELETE /api/admin/customer-origins` | `{ "origin" }` removes the origin and its list: new sign-ins stop. `{ "origin", "merchant_pubkey" }` takes one merchant off the list; the last merchant is refused with 409 (remove the origin). `{ removed }` is false when nothing was listed. Existing authorizations keep working until revoked |
 
 **Account page routes**, on the customer hostname with the customer's session:
 
 | Route | Does |
 |---|---|
-| `GET /api/customer/authorizations` | The apps that can act for the customer: origin, merchant name, when granted |
-| `POST /api/customer/authorizations/revoke` | Revoke one; it stops at its next call (§7) |
+| `GET /api/customer/authorizations` | The apps that can act for the customer: one entry per origin and merchant, with `app_origin`, `merchant_pubkey`, `merchant_name` and when granted. The merchant is the authorization's own, read from its `commerce_envelope:{merchant}` policy |
+| `POST /api/customer/authorizations/revoke` | Revoke one origin, for every merchant on it; it stops at its next call (§7) |
 
-**Binding each app to its merchant — #102.** `merchant_pubkey` is required when an origin is added (hex or npub, stored as hex). At verify (§3.3), Keycast takes the merchant from the row for the link's `app_origin`, which it recorded when the link was requested, so the app cannot change it:
-- a `merchant_pubkey` in the request that differs from the row's is refused with 400 and nothing is granted; for a new customer, no account is created either;
-- an omitted `merchant_pubkey` uses the row's;
+**Binding each grant to a listed merchant — #102, BY-15.** At verify (§3.3), Keycast reads the list of the link's `app_origin`, which it recorded when the link was requested, so the app cannot change which list it is. The team grant (§15) reads the list of the session's origin. The rule is the same for both:
+- a `merchant_pubkey` on the list is granted;
+- a `merchant_pubkey` not on the list is refused with 400 (`merchant_pubkey does not match this app`) and nothing is granted; for a new customer, no account is created either;
+- an omitted `merchant_pubkey` is granted the list's merchant when the list has exactly one; when it has more, it is refused with 400 (`merchant_pubkey is required: this app sells for more than one merchant`);
 - a `redirect_uri` on another origin than the link's is refused;
 - **a refused grant uses up the link.** Keycast learns the link's origin only by consuming it, so a misconfigured app makes the customer ask for a new link;
-- a merchant removed from the list after the link was sent: the grant is refused, because there is no merchant left to bind it to;
-- **posting an origin again** changes its name and key for new sign-ins only. Customers already signed in keep the merchant they were granted until they are revoked, so correcting a wrong key does not fix existing grants: revoke them as well.
+- an origin removed after the link was sent: the grant is refused. A merchant taken off the list: a grant naming it is refused;
+- **Keycast does not check that a store admitted the buyer.** Synvya Server does, under the store's buyer-access policy, and asks only for a merchant that passed;
+- **changing an origin's list** changes new grants only. Customers already signed in keep the merchant they were granted until they are revoked, so correcting a wrong key does not fix existing grants: take the wrong merchant off, and revoke them as well.
 
 Without this, a compromised orders app could ask for a different merchant and the customer's key would be allowed to send orders there.
 
@@ -303,4 +318,81 @@ New test files: `bcrypt_cleanup_test`, `tenant_isolation_test`, `magic_link_test
 2. Add `AWSManagedRulesAmazonIpReputationList`.
 3. Decide on `AWSManagedRulesCommonRuleSet` and `AWSManagedRulesKnownBadInputsRuleSet`, which staging has. Check real order sizes first: the common rules block request bodies over 8 KB, and orders are encrypted through `/api/nostr`.
 
-**Once per merchant — the approved list:** `POST /api/admin/customer-origins` on the owner hostname with `{ "origin": "https://orders.example.com", "merchant_name": "Example Coffee", "merchant_pubkey": "<hex or npub>" }`. `merchant_pubkey` is required, and a missing or invalid one gets 400. Check it: customers signing in through that app can only send orders to this key. It works at once, with no deploy, and fails until the customer hostname is set. There is no screen for it yet. A merchant not on the list gets 400 on sign-in requests and no email is sent. Posting the same origin again changes its name and key for new sign-ins; customers already signed in keep the merchant they were granted until revoked.
+**Once per merchant — the approved list:** `POST /api/admin/customer-origins` on the owner hostname with `{ "origin": "https://orders.example.com", "merchant_name": "Example Coffee", "merchant_pubkey": "<hex or npub>" }`. `merchant_pubkey` is required, and a missing or invalid one gets 400. Check it: customers signing in through that app can only send orders to this key. It works at once, with no deploy, and fails until the customer hostname is set. There is no screen for it yet. A merchant not on the list gets 400 on sign-in requests and no email is sent. Posting the same origin again with another key adds that merchant to the origin's list; to replace a key, post the new one and `DELETE` the old one with its `merchant_pubkey`. Customers already signed in keep the merchant they were granted until revoked.
+
+---
+
+## 15. Buyer teams
+
+A buyer account is a team in the customer tenant with its own key. Members order as the team: the team key signs and seals every order, through Keycast. The design is [buyer-team-keys.md](https://github.com/Synvya/docs/blob/main/02-auth-and-identity/architecture/buyer-team-keys.md); the routes Synvya Server and the buyer app use are listed in [store-api-contract.md](https://github.com/Synvya/docs/blob/main/06-domains-and-services/specs/store-api-contract.md) §12.8.
+
+**Reality:** built on `synvya/buyer-teams` (2026-11-16), not merged. Migration `20261116000000_add_buyer_teams.sql`.
+
+**Data.** A team is a `teams` row in the customer tenant with one `stored_keys` row, generated and encrypted by Keycast like any stored key. `team_users.role` is `admin`, `orderer` or `viewer` (the migration widens the check; `admin` and `member` stay valid for owner teams, and the owner routes refuse `orderer` and `viewer`). A member's grant is an `authorizations` row on the team key with `member_pubkey` set. `team_signing_activity` records each signature and encryption under such a grant: the grant, the team key, the member, the method and the event kind. Grants with no member (restaurant staff, support) write nothing there.
+
+**Customer routes**, on the customer hostname with the Bearer session from §3.3. Each path is in `is_customer_route` by itself; the generic `/api/teams/*` and `/api/invitations/*` routes still answer 404 there.
+
+| Route | Who | Body or query | Answer |
+|---|---|---|---|
+| `GET /api/customer/teams` | Any buyer | — | `{ teams: [{ team_pubkey, name, role, joined_at }] }` |
+| `POST /api/customer/teams` | Any buyer; becomes the first `admin` | `{ name? }` | `{ team_pubkey, name, role: "admin" }` |
+| `GET /api/customer/teams/members` | A member | `?team_pubkey=` | `{ team_pubkey, name, members: [{ pubkey, email, role, joined_at }] }` |
+| `POST /api/customer/teams/invite` | Team `admin` | `{ team_pubkey, email, role, app_url }` | `{ invitation: { email, role, expires_at } }`. Emails `app_url` with `team_invite=<token>` added; `app_url` must be on the approved list (§10) |
+| `POST /api/customer/teams/accept` | The invited email, signed in | `{ token }` | `{ team_pubkey, name, role }`. 404 `invitation_not_found` for an unknown, accepted, withdrawn or expired invitation |
+| `GET /api/customer/teams/invitations` | Team `admin` | `?team_pubkey=` | `{ invitations: [{ id, email, role, invited_by_email, created_at, expires_at }] }`, newest first. Pending only: not accepted, not withdrawn, not past `expires_at`. 403 `forbidden` for a member who is not an `admin`; 404 `not_found` for a team the caller is not on |
+| `POST /api/customer/teams/invitations/withdraw` | Team `admin` | `{ team_pubkey, invitation_id }` | `{ withdrawn: true }`. Sets `team_invitations.revoked_at`, so the link answers 404 at accept, and logs `invitation_withdrawn` in `customer_team_events` in the same transaction. 404 `invitation_not_found` for an invitation that is not pending on this team; 403 `forbidden` for a member who is not an `admin`. No fresh confirmation |
+| `POST /api/customer/teams/role` | Team `admin` | `{ team_pubkey, member_pubkey, role }` | Echo. 409 `last_admin` for the last admin |
+| `POST /api/customer/teams/remove` | Team `admin`, or the member to leave | `{ team_pubkey, member_pubkey }` | `{ removed, revoked_grants }`. 409 `last_admin` for the last admin |
+| `POST /api/customer/teams/grant` | A member | `{ team_pubkey, client_id, redirect_uri, scope, merchant_pubkey? }` | `{ team_pubkey, role, permission, session_token, expires_in, authorization: { bunker_url } }` |
+| `GET /api/customer/session` | Any buyer; called by Synvya Server with the buyer's Bearer token | — | `{ pubkey, email }`: the session's personal key and email. 401 for a missing, forged or expired token, or one of another tenant. The server makes its own buyer session from the answer |
+| `POST /api/customer/confirmations/:token` | The member who asked for the change | — | `{ confirmation_id, action, confirmed_at }`. 404 `not_found` for another member's session, no session or an unknown token; 410 `confirmation_expired` for a used or expired one. See "Fresh confirmation" below |
+| `POST /api/customer/confirmations/:token/renew` | The member the expired link was sent to | — | 201 `{ confirmation_id, expires_at }`: a new confirmation bound to the same change, with its link mailed. 404 `not_found` as above; 409 `confirmation_unexpired` while the link still works; 409 `confirmation_used` once it was used, expired or not |
+
+**Codes.** Every refusal of a `/api/customer/teams*` route carries a `code` beside `error`, in Keycast's flat body; the statuses are unchanged. The codes and their cases are the table "The codes of the buyer app's team routes" in [store-api-contract.md](https://github.com/Synvya/docs/blob/main/06-domains-and-services/specs/store-api-contract.md) §12.8. Two refusals the table does not list: 409 `invitation_pending` (invite, the email already has a pending invitation) and 429 `rate_limited` (invite). A server failure answers 500 `internal_error`. Each route answers 404 `not_found` on any hostname but the customer one. Code: the `Refusal` type in `api/src/api/http/buyer_teams.rs`, which maps the shared `ApiError` to the common codes; Keycast's `ApiError` and the admin routes are unchanged. The `last_admin` refusal keeps the message `last_admin` beside `code: "last_admin"`.
+
+The invitation routes are `list_team_invitations` and `withdraw_team_invitation` in `api/src/api/http/buyer_teams.rs`; the queries are `BuyerTeamRepository::list_pending_invitations` and `withdraw_invitation`. No migration: a withdrawal uses the existing `revoked_at` column, as the owner tenant's withdrawal does.
+
+**Fresh confirmation** (BSP-14; [store-api-contract.md](https://github.com/Synvya/docs/blob/main/06-domains-and-services/specs/store-api-contract.md) §14.5). `invite`, `role` and `remove` change who orders as the team, so each needs a confirmation from the member who asks, even though a script on the buyer app's page could hold the session. Migration `20261118000000_add_fresh_confirmations.sql`; code `api/src/api/http/confirmations.rs`.
+
+1. After the caller's role and the body pass, a request with no usable confirmation answers 428 `{ error, code: "confirmation_required", confirmation_id, expires_at }` and changes nothing. Keycast emails the member `<origin>/confirm/keycast/<token>`: `<origin>` is the request's `Origin` when it is in `ALLOWED_ORIGINS`, otherwise the first entry. The dev sender logs `[DEV EMAIL] Confirmation link for <email> to <what>: <link>`.
+2. The buyer app calls `POST /api/customer/confirmations/:token` with the member's Bearer session.
+3. The app sends the same request again with `X-Synvya-Confirmation: <confirmation_id>`. It runs only if the confirmation is confirmed, unspent, unexpired, the same member's and bound to the same method, path and body (SHA-256 of `METHOD \n path \n body`); the run spends it. Anything else answers 428 again with a new confirmation.
+
+A confirmation lasts 10 minutes from the 428 and is used once. When the link expired before the member used it, the app calls `POST /api/customer/confirmations/:token/renew` with the expired token and the same session. Keycast adds a row with the same member, action and digest, mails its link as in step 1 (the same email words, from the stored action), and leaves the expired row as it is. The renewal counts against the per-IP and per-email limits of the email routes (`confirmation_renew`). The table `fresh_confirmations` keeps the token's SHA-256 only. `accept`, `grant` and the reads need none, and the admin routes Synvya Server calls need none.
+
+**Admin routes**, on the owner hostname, full admin (Synvya Server signs with NIP-98). They act on the customer tenant.
+
+| Route | Body or query | Answer |
+|---|---|---|
+| `POST /api/admin/customer-teams` | `{ name?, admin_email? \| admin_pubkey? }`; neither makes a team with no member | `{ team_pubkey, name, admin_pubkey }` |
+| `GET /api/admin/customer-teams` | `?email=` or `?pubkey=` | `{ pubkey, teams: [...] }` |
+| `GET /api/admin/customer-teams/:team_pubkey/members` | — | As the customer route |
+| `POST /api/admin/customer-teams/:team_pubkey/admins` | `{ email \| pubkey }` | `{ team_pubkey, admin_pubkey }`. Adds the person or raises them to `admin`: a store invitation accepted, or the support restore. The server writes the audit record |
+| `DELETE /api/admin/customer-teams/:team_pubkey/members/:member_pubkey` | — | `{ removed: true, revoked_grants }`. Removes the member and revokes their grants: a buyer account closed. The last admin may go only when no other member remains (409 `last_admin` otherwise), so the team is left empty with its key |
+| `DELETE /api/admin/customer-teams/:team_pubkey` | — | `{ deleted: true }`; 409 while the team has members |
+
+**The grant on the team key.** `/api/customer/teams/grant`, or `/api/auth/magic-link/verify` with `team_pubkey` beside the grant fields, checks the caller's role:
+
+- `admin` or `orderer`: `commerce_envelope` for the merchant, with `sent_by` set to the member's personal key. The policy is the team's own, one for each merchant and member.
+- `viewer`: `decrypt_only`. It reads the replies and sends nothing.
+- anyone else: 403, and nothing is created. On verify, an email with no account is refused before an account is made; the link is used up, as for any refused grant.
+
+The merchant comes from the approved list, by the session's origin on the grant route and by the link's origin on verify (§10). The answer's `session_token` names the grant, so `/api/nostr` signs with the team key; `get_public_key` answers the team key.
+
+**`sent_by`.** On a team grant, `commerce_envelope` encrypts an envelope only if its content, the payload as JSON, holds `extensions["openmarkets:sent_by"].pubkey` equal to the member's personal key in lowercase hex. A missing, malformed or different value is refused. Personal grants (the orders app) do not check it.
+
+**Revocation.** Removing a member, making a member a `viewer`, or the member deleting their account revokes their grants on the team key at once (the RPC cache and the signer are told, as in §7). Deleting an account is never refused: if the person was the last `admin`, the team is left with no admin until the admin route restores one.
+
+## 16. A buyer team's inbox relays
+
+A buyer team's key publishes a `kind:10050` (NIP-17 inbox relays), so a store's reply to the team goes where the team reads. Open Markets sends a reply to the recipient's `kind:10050` ([inbound-messages.md](https://github.com/Synvya/docs/blob/main/01-core-platform/architecture/inbound-messages.md) §4.9, stage 136 of todo-stores.md). Keycast publishes it because Keycast holds the team key; no grant gains the right to sign it, so no member's app can move the team's inbox.
+
+**When.** When a team is made (`make_team`: the customer route and the admin route), with the key still in memory, and by a sweep at start that publishes for every customer-tenant team whose published list differs from the configured one. A team made before this section gets its event from the first sweep. A changed list reaches every team at the next start.
+
+**The event.** `kind:10050`, content empty, one `["relay", <url>]` tag per entry of `CUSTOMER_TEAM_INBOX_RELAYS`, signed by the team key. It is replaceable, so a republish replaces it.
+
+**Two lists.** `CUSTOMER_TEAM_INBOX_RELAYS` is what the event names: the relay URLs a buyer app and a store's server can reach. The event is published to `BUNKER_RELAYS`, the relays Keycast itself can reach. They differ on a local stack (`ws://relay.local.synvya.com:7777` named, `ws://host.docker.internal:7777` reached); on staging and production they are the same relays. Unset, Keycast publishes nothing and the sweep does nothing.
+
+**The record.** `customer_team_inbox` (`stored_key_id` primary key, `relays` as published, comma-joined, `event_id`, `published_at`). A team whose row holds the configured list is skipped, so the sweep decrypts a team key only when the list changed or the team has never been published. Migration `20261124000000_add_customer_team_inbox.sql`; code `api/src/team_inbox.rs`.
+
+**Failure.** Publishing is best effort and never fails the team's creation. A publish that no relay accepts writes no row, so the next start tries again, and a warning names the team key.

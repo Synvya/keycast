@@ -104,6 +104,12 @@ fn request_domain(parts: &Parts) -> Option<String> {
 
 /// The API routes that exist on the customer tenant's hostname.
 fn is_customer_route(path: &str) -> bool {
+    // Synvya: a fresh confirmation's link token, one path segment, and its renewal under it
+    // (store API contract §14.5).
+    if let Some(rest) = path.strip_prefix("/customer/confirmations/") {
+        let token = rest.strip_suffix("/renew").unwrap_or(rest);
+        return !token.is_empty() && !token.contains('/');
+    }
     matches!(
         path,
         "/nostr"
@@ -112,6 +118,21 @@ fn is_customer_route(path: &str) -> bool {
             | "/customer/account"
             | "/customer/authorizations"
             | "/customer/authorizations/revoke"
+            // Whose session this is: Synvya Server makes its buyer session from the answer.
+            | "/customer/session"
+            // Buyer teams: only what buyer-team-keys.md needs. Never the generic /teams routes,
+            // which can make a full-access bunker on a team key.
+            | "/customer/teams"
+            | "/customer/teams/members"
+            | "/customer/teams/invite"
+            | "/customer/teams/accept"
+            | "/customer/teams/role"
+            | "/customer/teams/remove"
+            | "/customer/teams/invitations"
+            | "/customer/teams/invitations/withdraw"
+            | "/customer/teams/grant"
+            // Synvya: the buyer's own display name (display_name.rs).
+            | "/customer/display-name"
     )
 }
 

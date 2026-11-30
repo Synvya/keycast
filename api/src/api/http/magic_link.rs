@@ -6,6 +6,7 @@ use super::auth::{
     generate_server_signed_ucan_with_lifetime, token_expiry_seconds, AuthError,
     DeleteAccountResponse,
 };
+use super::buyer_teams::{create_team_grant, TeamGrantError, TeamGrantRequest};
 use super::oauth::{create_oauth_authorization, CreateAuthorizationParams};
 use super::routes::AuthState;
 use crate::api::tenant::TenantExtractor;
@@ -31,10 +32,6 @@ use std::net::IpAddr;
 
 /// How long a link works.
 const MAGIC_LINK_EXPIRY_MINUTES: i64 = 15;
-/// At most one link per email in this many seconds.
-const EMAIL_WINDOW_SECONDS: u64 = 60;
-/// At most this many links per email per hour.
-const EMAIL_HOURLY_LIMIT: i64 = 5;
 /// At most this many requests per IP per hour.
 const IP_HOURLY_LIMIT: u64 = 20;
 const HOUR_SECONDS: u64 = 3600;
@@ -96,7 +93,7 @@ pub async fn allowed_app_url(
     }
 
     let merchant_name = CustomerAppOriginRepository::new(pool.clone())
-        .find_merchant_name(tenant_id, &url.origin().ascii_serialization())
+        .find_name(tenant_id, &url.origin().ascii_serialization())
         .await?;
     Ok(merchant_name.map(|merchant_name| (url, merchant_name)))
 }
@@ -109,6 +106,90 @@ pub fn magic_link(app_url: &Url, token: &str) -> String {
     link.to_string()
 }
 
+/// The per-email limits on sign-in links. A deployment keeps the defaults; a
+/// local stack may relax them, because its test buyers sign in again and
+/// again (Synvya/keycast#108). The per-IP limit is not configurable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmailLimits {
+    /// At most one link per email in this many seconds. 0 turns the check off.
+    pub window_seconds: u64,
+    /// At most this many links per email per hour.
+    pub hourly: i64,
+}
+
+impl EmailLimits {
+    pub const DEFAULT: EmailLimits = EmailLimits {
+        window_seconds: 60,
+        hourly: 5,
+    };
+
+    /// The limits from `MAGIC_LINK_EMAIL_WINDOW_SECONDS` and
+    /// `MAGIC_LINK_EMAIL_HOURLY_LIMIT`, given `NODE_ENV`. Unset means the
+    /// default. A value looser than the default is refused on a deployment
+    /// (`NODE_ENV` `production` or `staging`), so a stray variable cannot switch
+    /// the abuse limits off there.
+    pub fn from_values(
+        window: Option<&str>,
+        hourly: Option<&str>,
+        node_env: &str,
+    ) -> Result<Self, String> {
+        let window_seconds = match window {
+            None => Self::DEFAULT.window_seconds,
+            Some(v) => v
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("MAGIC_LINK_EMAIL_WINDOW_SECONDS must be a whole number of seconds, got \"{v}\""))?,
+        };
+        let hourly = match hourly {
+            None => Self::DEFAULT.hourly,
+            Some(v) => v
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    format!(
+                        "MAGIC_LINK_EMAIL_HOURLY_LIMIT must be a whole number above 0, got \"{v}\""
+                    )
+                })?,
+        };
+        let limits = EmailLimits {
+            window_seconds,
+            hourly,
+        };
+        let relaxed =
+            window_seconds < Self::DEFAULT.window_seconds || hourly > Self::DEFAULT.hourly;
+        if relaxed && (node_env == "production" || node_env == "staging") {
+            return Err(format!(
+                "MAGIC_LINK_EMAIL_WINDOW_SECONDS and MAGIC_LINK_EMAIL_HOURLY_LIMIT may not be looser than {}s and {} per hour when NODE_ENV={node_env}",
+                Self::DEFAULT.window_seconds,
+                Self::DEFAULT.hourly
+            ));
+        }
+        Ok(limits)
+    }
+
+    /// The limits from the process environment.
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_values(
+            std::env::var("MAGIC_LINK_EMAIL_WINDOW_SECONDS")
+                .ok()
+                .as_deref(),
+            std::env::var("MAGIC_LINK_EMAIL_HOURLY_LIMIT")
+                .ok()
+                .as_deref(),
+            &std::env::var("NODE_ENV").unwrap_or_default(),
+        )
+    }
+
+    /// The limits this process runs with, read once. Startup has already
+    /// refused a bad value (`from_env` in main), so a failure here keeps the defaults.
+    pub fn current() -> Self {
+        static LIMITS: std::sync::OnceLock<EmailLimits> = std::sync::OnceLock::new();
+        *LIMITS.get_or_init(|| Self::from_env().unwrap_or(Self::DEFAULT))
+    }
+}
+
 /// A link to send.
 pub struct LinkRequest<'a> {
     pub tenant_id: i64,
@@ -117,6 +198,7 @@ pub struct LinkRequest<'a> {
     pub merchant_name: &'a str,
     pub purpose: &'a str,
     pub request_ip: Option<IpAddr>,
+    pub limits: EmailLimits,
 }
 
 /// Apply the limits, store the token and send the email. Returns whether a link was sent.
@@ -135,6 +217,7 @@ pub async fn send_link(
         merchant_name,
         purpose,
         request_ip,
+        limits,
     } = request;
 
     if let Some(ip) = request_ip {
@@ -148,7 +231,7 @@ pub async fn send_link(
     let repo = MagicLinkTokenRepository::new(pool.clone());
     let an_hour_ago = Utc::now() - Duration::hours(1);
     match repo.count_recent(tenant_id, email, an_hour_ago).await {
-        Ok(count) if count >= EMAIL_HOURLY_LIMIT => {
+        Ok(count) if count >= limits.hourly => {
             tracing::warn!("Sign-in link throttled: hourly limit for one email");
             return false;
         }
@@ -164,7 +247,9 @@ pub async fn send_link(
         "magic_link:email:{tenant_id}:{purpose}:{}",
         rate_limit::email_key(email)
     );
-    if !rate_limit::once_per_window(redis, &key, EMAIL_WINDOW_SECONDS).await {
+    if limits.window_seconds > 0
+        && !rate_limit::once_per_window(redis, &key, limits.window_seconds).await
+    {
         tracing::warn!("Sign-in link throttled: one link per email per minute");
         return false;
     }
@@ -283,6 +368,7 @@ pub async fn request_magic_link(
                 merchant_name: &merchant_name,
                 purpose: &purpose,
                 request_ip,
+                limits: EmailLimits::current(),
             },
         )
         .await;
@@ -300,6 +386,9 @@ pub struct VerifyMagicLinkRequest {
     pub merchant_pubkey: Option<String>,
     /// A secret key from the browser, stored as the key of a new account.
     pub local_key: Option<String>,
+    /// Take the grant on this buyer team's key instead of the customer's own key. Needs the
+    /// grant fields, and an account that is already a member of the team.
+    pub team_pubkey: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -317,11 +406,11 @@ pub struct VerifyMagicLinkResponse {
 }
 
 /// What the app asked to be allowed to do for the customer.
-struct CommerceGrant {
-    client_id: String,
-    redirect_uri: String,
+pub(super) struct CommerceGrant {
+    pub(super) client_id: String,
+    pub(super) redirect_uri: String,
     /// Who the app says the merchant is. The approved list decides; this can only disagree.
-    merchant_pubkey: Option<PublicKey>,
+    pub(super) merchant_pubkey: Option<PublicKey>,
 }
 
 /// Read the grant from the request. client_id, redirect_uri and scope come together or not at
@@ -371,9 +460,13 @@ fn same_origin(a: &str, b: &str) -> bool {
     }
 }
 
-/// The merchant a grant is for, in hex: the approved list's merchant for the link's app. Keycast
+/// The merchant a grant is for, in hex, from the merchant list of the link's app. Keycast
 /// recorded the link's page when it was requested, so the app cannot change which row this is.
-async fn merchant_for_grant(
+///
+/// A named merchant must be on the list. An omitted one is allowed only when the list has
+/// exactly one merchant. Keycast does not know which stores admitted the buyer: the server
+/// checks that before it asks.
+pub(super) async fn merchant_for_grant(
     pool: &PgPool,
     tenant_id: i64,
     link_app_url: &str,
@@ -389,20 +482,35 @@ async fn merchant_for_grant(
         .map_err(|_| AuthError::BadRequest(INVALID_LINK.to_string()))?
         .origin()
         .ascii_serialization();
-    let merchant = CustomerAppOriginRepository::new(pool.clone())
-        .find_merchant_pubkey(tenant_id, &origin)
+    let merchants = CustomerAppOriginRepository::new(pool.clone())
+        .find_merchant_pubkeys(tenant_id, &origin)
         .await?
         .ok_or_else(|| AuthError::BadRequest("This app is not allowed".to_string()))?;
 
-    if let Some(requested) = &grant.merchant_pubkey {
-        if requested.to_hex() != merchant {
-            return Err(AuthError::BadRequest(
-                "merchant_pubkey does not match this app".to_string(),
-            ));
-        }
-    }
+    choose_merchant(&merchants, grant.merchant_pubkey.as_ref())
+        .map_err(|msg| AuthError::BadRequest(msg.to_string()))
+}
 
-    Ok(merchant)
+/// The grant rule over an origin's merchant list.
+fn choose_merchant(
+    merchants: &[String],
+    requested: Option<&nostr_sdk::PublicKey>,
+) -> Result<String, &'static str> {
+    match requested {
+        Some(requested) => {
+            let requested = requested.to_hex();
+            if merchants.contains(&requested) {
+                Ok(requested)
+            } else {
+                Err("merchant_pubkey does not match this app")
+            }
+        }
+        None => match merchants {
+            [only] => Ok(only.clone()),
+            [] => Err("This app has no merchant"),
+            _ => Err("merchant_pubkey is required: this app sells for more than one merchant"),
+        },
+    }
 }
 
 /// The customer's pubkey, creating the account and its key on the first click.
@@ -524,6 +632,19 @@ pub async fn verify_magic_link(
         })
         .transpose()?;
     let grant = parse_commerce_grant(&req)?;
+    let team_pubkey = match (req.team_pubkey.as_deref(), &grant) {
+        (None, _) => None,
+        (Some(_), None) => {
+            return Err(AuthError::BadRequest(
+                "team_pubkey needs client_id, redirect_uri and scope".to_string(),
+            ))
+        }
+        (Some(team_pubkey), Some(_)) => Some(
+            PublicKey::from_hex(team_pubkey)
+                .map_err(|_| AuthError::BadRequest("Invalid team_pubkey".to_string()))?
+                .to_hex(),
+        ),
+    };
 
     let link = MagicLinkTokenRepository::new(auth_state.state.db.clone())
         .consume(&req.token, tenant_id)
@@ -544,6 +665,18 @@ pub async fn verify_magic_link(
         }
         None => None,
     };
+
+    if let (Some(team_pubkey), Some((grant, merchant))) = (team_pubkey, &grant) {
+        return verify_with_team_grant(
+            &auth_state,
+            tenant_id,
+            &link.email,
+            &team_pubkey,
+            grant,
+            merchant,
+        )
+        .await;
+    }
 
     let pubkey_hex =
         find_or_create_customer(&auth_state, tenant_id, &link.email, local_key).await?;
@@ -607,9 +740,58 @@ pub async fn verify_magic_link(
     .into_response())
 }
 
+/// Sign in and take a grant on a buyer team's key. Only a member can, so the account must
+/// already exist: nothing is created for a refused request. An admin or orderer gets
+/// `commerce_envelope` for the merchant; a viewer gets `decrypt_only`.
+async fn verify_with_team_grant(
+    auth_state: &AuthState,
+    tenant_id: i64,
+    email: &str,
+    team_pubkey: &str,
+    grant: &CommerceGrant,
+    merchant: &str,
+) -> Result<Response, AuthError> {
+    let not_member = || AuthError::Forbidden("Not a member of this team".to_string());
+    let pubkey_hex = UserRepository::new(auth_state.state.db.clone())
+        .find_pubkey_by_email(email, tenant_id)
+        .await?
+        .ok_or_else(not_member)?;
+
+    let created = create_team_grant(
+        auth_state,
+        TeamGrantRequest {
+            tenant_id,
+            team_pubkey,
+            member_pubkey: &pubkey_hex,
+            member_email: email,
+            merchant_pubkey: merchant,
+            client_id: &grant.client_id,
+            redirect_uri: &grant.redirect_uri,
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        TeamGrantError::NotMember => not_member(),
+        TeamGrantError::Internal(msg) => AuthError::Internal(msg),
+    })?;
+
+    Ok(Json(VerifyMagicLinkResponse {
+        success: true,
+        session_token: created.session_token,
+        expires_in: token_expiry_seconds(),
+        authorization: Some(VerifiedAuthorization {
+            bunker_url: created.bunker_url,
+        }),
+    })
+    .into_response())
+}
+
 #[derive(Debug, Serialize)]
 pub struct CustomerApp {
     pub app_origin: String,
+    /// The merchant this app may send orders to. An origin that sells for several merchants
+    /// has one entry per merchant; revoking the origin revokes them all.
+    pub merchant_pubkey: Option<String>,
     pub merchant_name: Option<String>,
     pub granted_at: chrono::DateTime<Utc>,
 }
@@ -635,11 +817,14 @@ pub async fn list_customer_apps(
         .list_customer_apps(&pubkey, tenant_id)
         .await?
         .into_iter()
-        .map(|(app_origin, merchant_name, granted_at)| CustomerApp {
-            app_origin,
-            merchant_name,
-            granted_at,
-        })
+        .map(
+            |(app_origin, merchant_pubkey, merchant_name, granted_at)| CustomerApp {
+                app_origin,
+                merchant_pubkey,
+                merchant_name,
+                granted_at,
+            },
+        )
         .collect();
 
     Ok(Json(CustomerAppsResponse { authorizations }).into_response())
@@ -696,6 +881,50 @@ pub async fn revoke_customer_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_email_limits_default_when_unset() {
+        for env in ["", "development", "staging", "production"] {
+            assert_eq!(
+                EmailLimits::from_values(None, None, env),
+                Ok(EmailLimits::DEFAULT)
+            );
+        }
+    }
+
+    #[test]
+    fn test_email_limits_relax_locally() {
+        assert_eq!(
+            EmailLimits::from_values(Some("0"), Some("1000"), "development"),
+            Ok(EmailLimits {
+                window_seconds: 0,
+                hourly: 1000
+            })
+        );
+    }
+
+    #[test]
+    fn test_email_limits_refuse_a_relaxed_value_on_a_deployment() {
+        for env in ["staging", "production"] {
+            assert!(EmailLimits::from_values(Some("0"), None, env).is_err());
+            assert!(EmailLimits::from_values(None, Some("6"), env).is_err());
+            // Stricter than the default is allowed anywhere
+            assert_eq!(
+                EmailLimits::from_values(Some("120"), Some("3"), env),
+                Ok(EmailLimits {
+                    window_seconds: 120,
+                    hourly: 3
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn test_email_limits_refuse_a_malformed_value() {
+        assert!(EmailLimits::from_values(Some("soon"), None, "development").is_err());
+        assert!(EmailLimits::from_values(None, Some("0"), "development").is_err());
+        assert!(EmailLimits::from_values(None, Some("-1"), "development").is_err());
+    }
 
     #[test]
     fn test_normalize_email() {

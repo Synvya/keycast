@@ -296,6 +296,19 @@ fn validate_environment() -> Result<(), String> {
         _ => errors.push("KMS_PROVIDER must be 'file', 'gcp', or 'aws'"),
     }
 
+    // The per-email sign-in link limits: relaxed on a local stack only
+    let email_limits_error = keycast_api::api::http::magic_link::EmailLimits::from_env().err();
+    if let Some(e) = &email_limits_error {
+        errors.push(e.as_str());
+    }
+
+    // Synvya: the origins that may have the staff challenge signed; https on a deployment
+    let staff_origins_error =
+        keycast_api::api::http::staff_challenge::StaffChallengeOrigins::from_env().err();
+    if let Some(e) = &staff_origins_error {
+        errors.push(e.as_str());
+    }
+
     // Docker deployment requires additional vars
     if env::var("POSTGRES_PASSWORD").is_err() {
         // Only required for docker-compose, so just warn
@@ -569,11 +582,21 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
     tracing::info!("✔︎ Tenant cache initialized (preload deferred)");
 
     // Customer accounts live in their own tenant, created here rather than by a request
-    match keycast_api::api::tenant::ensure_customer_tenant(&database.pool).await {
-        Ok(Some(tenant)) => tracing::info!("✔︎ Customer tenant ready (id {})", tenant.id),
-        Ok(None) => tracing::info!("CUSTOMER_TENANT_DOMAIN not set; customer accounts are off"),
-        Err(e) => tracing::error!("Failed to create the customer tenant: {}", e),
-    }
+    let customer_tenant_id =
+        match keycast_api::api::tenant::ensure_customer_tenant(&database.pool).await {
+            Ok(Some(tenant)) => {
+                tracing::info!("✔︎ Customer tenant ready (id {})", tenant.id);
+                Some(tenant.id)
+            }
+            Ok(None) => {
+                tracing::info!("CUSTOMER_TENANT_DOMAIN not set; customer accounts are off");
+                None
+            }
+            Err(e) => {
+                tracing::error!("Failed to create the customer tenant: {}", e);
+                None
+            }
+        };
 
     // Create bcrypt queue for async password hashing during registration
     // Uses email verification latency as natural buffer for CPU-intensive work
@@ -617,6 +640,15 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
     keycast_api::state::KEYCAST_STATE
         .set(api_state.clone())
         .ok();
+
+    // Each buyer team's kind:10050, for teams whose published list is not the configured one
+    if let Some(tenant_id) = customer_tenant_id {
+        let _team_inbox_handle = keycast_api::team_inbox::spawn_sweep(
+            database.pool.clone(),
+            api_state.key_manager.clone(),
+            tenant_id,
+        );
+    }
 
     // Get API port (default 3000)
     let api_port = env::var("PORT")
@@ -1021,8 +1053,17 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
     // Close task tracker to prevent new tasks from being spawned
     task_tracker.close();
 
+    // Leave the cluster first. Nothing deregisters the instance on drop, so a
+    // restarted instance found this one still in the hashring and skipped every
+    // bunker hashed to it until the 30-second stale cleanup.
+    if let Err(e) = coordinator.force_deregister().await {
+        tracing::warn!(
+            "Cluster deregister failed; the stale cleanup removes this instance: {}",
+            e
+        );
+    }
+
     // Shutdown signer client (disconnect from relays)
-    // Note: ClusterCoordinator will be dropped automatically, triggering deregister
     client_for_shutdown.shutdown().await;
 
     // Wait for API server to drain (max 15s to leave buffer before Cloud Run's 30s timeout)

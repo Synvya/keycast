@@ -10,6 +10,7 @@ pub mod nostr_profile;
 pub mod rate_limit;
 pub mod redis;
 pub mod state;
+pub mod team_inbox;
 pub mod ucan_auth;
 
 pub use redis::PrefixedRedis;

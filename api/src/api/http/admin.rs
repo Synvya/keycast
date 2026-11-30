@@ -16,11 +16,12 @@ use crate::handlers::http_rpc_handler::invalidate_handlers_for_bunker;
 use crate::state::{get_key_manager, get_secret_pool};
 use keycast_core::bunker_key::derive_bunker_keys;
 use keycast_core::metrics::METRICS;
+use keycast_core::repositories::{add_member_logged, remove_member_logged, OwnerTeamEvent};
 use keycast_core::repositories::{
     AuthorizationRepository, ClaimTokenRepository, OAuthAuthorizationRepository, PolicyRepository,
     RestaurantKeySummary, StoredKeyRepository, TeamRepository, TeamSearchResult, UserRepository,
 };
-use keycast_core::repositories::{CustomerAppOrigin, CustomerAppOriginRepository};
+use keycast_core::repositories::{CustomerAppOrigin, CustomerAppOriginRepository, MerchantRemoval};
 use keycast_core::types::authorization::Authorization;
 use keycast_core::types::claim_token::generate_claim_token;
 
@@ -1546,10 +1547,21 @@ pub async fn grant_team_support_access(
         .await
         .map_err(|e| ApiError::internal(format!("Failed to check membership: {}", e)))?
     {
-        team_repo
-            .add_member(team_id, caller, "member")
-            .await
-            .map_err(|e| ApiError::internal(format!("Failed to add support member: {}", e)))?;
+        // Synvya: on the team change log, so the store sees that support joined.
+        add_member_logged(
+            pool,
+            &OwnerTeamEvent {
+                tenant_id,
+                team_id,
+                action: "added",
+                member_pubkey: caller,
+                role: Some("member"),
+                actor_pubkey: Some(caller),
+                by_support: true,
+            },
+        )
+        .await
+        .map_err(|e| ApiError::internal(format!("Failed to add support member: {}", e)))?;
     }
 
     let secret_pool = get_secret_pool().map_err(|e| ApiError::internal(e.to_string()))?;
@@ -1716,10 +1728,21 @@ pub async fn release_team_support_access(
     let mut removed_membership = false;
     match team_repo.get_member(team_id, caller).await {
         Ok(member) if matches!(member.role, keycast_core::types::user::TeamUserRole::Member) => {
-            team_repo
-                .remove_member(team_id, caller)
-                .await
-                .map_err(|e| ApiError::internal(format!("Failed to remove member: {}", e)))?;
+            // Synvya: on the team change log, so the store sees that support left.
+            remove_member_logged(
+                pool,
+                &OwnerTeamEvent {
+                    tenant_id,
+                    team_id,
+                    action: "removed",
+                    member_pubkey: caller,
+                    role: None,
+                    actor_pubkey: Some(caller),
+                    by_support: true,
+                },
+            )
+            .await
+            .map_err(|e| ApiError::internal(format!("Failed to remove member: {}", e)))?;
             removed_membership = true;
         }
         Ok(_) => {
@@ -2037,11 +2060,19 @@ pub struct AddCustomerOriginRequest {
     /// Hex or npub. Defaults to empty so a missing key gets the same 400 as an invalid one.
     #[serde(default)]
     pub merchant_pubkey: String,
+    /// The origin's own name, for the sign-in email. Optional: a one-merchant origin uses the
+    /// merchant's name.
+    #[serde(default)]
+    pub origin_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct RemoveCustomerOriginRequest {
     pub origin: String,
+    /// Hex or npub. Given: take only this merchant off the origin's list. Omitted: remove the
+    /// origin with all its merchants.
+    #[serde(default)]
+    pub merchant_pubkey: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2051,7 +2082,7 @@ pub struct RemoveCustomerOriginResponse {
 
 /// The customer tenant's id. These routes run on another hostname, since the customer hostname
 /// has no admin routes.
-async fn customer_tenant_id(pool: &sqlx::PgPool) -> ApiResult<i64> {
+pub(super) async fn customer_tenant_id(pool: &sqlx::PgPool) -> ApiResult<i64> {
     let domain = crate::api::tenant::customer_tenant_domain()
         .ok_or_else(|| ApiError::bad_request("CUSTOMER_TENANT_DOMAIN is not set"))?;
     crate::api::tenant::get_tenant_by_domain(pool, &domain)
@@ -2064,7 +2095,17 @@ async fn customer_tenant_id(pool: &sqlx::PgPool) -> ApiResult<i64> {
 fn normalize_app_origin(origin: &str) -> ApiResult<String> {
     let url = nostr_sdk::Url::parse(origin.trim())
         .map_err(|_| ApiError::bad_request("Invalid origin"))?;
-    let is_local = matches!(url.host_str(), Some("localhost") | Some("127.0.0.1"));
+    // Synvya: a local stack's apps are http names under local.synvya.com, as
+    // the staff challenge allows them, away from a deployment or with
+    // ALLOW_LOCALHOST_ORIGINS=true.
+    let node_env = std::env::var("NODE_ENV").unwrap_or_default();
+    let deployment = node_env == "staging" || node_env == "production";
+    let allow_localhost = std::env::var("ALLOW_LOCALHOST_ORIGINS").is_ok_and(|v| v == "true");
+    let synvya_local = (!deployment || allow_localhost)
+        && url
+            .host_str()
+            .is_some_and(|h| h.ends_with(".local.synvya.com"));
+    let is_local = matches!(url.host_str(), Some("localhost") | Some("127.0.0.1")) || synvya_local;
     let allowed_scheme = url.scheme() == "https" || (url.scheme() == "http" && is_local);
     let is_only_an_origin = url.path() == "/"
         && url.query().is_none()
@@ -2106,7 +2147,8 @@ pub async fn list_customer_origins(
     Ok(Json(origins))
 }
 
-/// POST /api/admin/customer-origins - add a merchant's orders app. Takes effect at once.
+/// POST /api/admin/customer-origins - put a merchant on an origin's list, approving the origin
+/// if it is new. Takes effect at once. Merchants already on the list stay.
 pub async fn add_customer_origin(
     State(auth_state): State<AuthState>,
     auth: UcanAuth,
@@ -2121,16 +2163,27 @@ pub async fn add_customer_origin(
         return Err(ApiError::bad_request("merchant_name is required"));
     }
     let merchant_pubkey = normalize_merchant_pubkey(&req.merchant_pubkey)?;
+    let origin_name = match req.origin_name.as_deref().map(str::trim) {
+        Some("") => return Err(ApiError::bad_request("origin_name must not be empty")),
+        other => other,
+    };
 
     let pool = &auth_state.state.db;
     let tenant_id = customer_tenant_id(pool).await?;
     let added = CustomerAppOriginRepository::new(pool.clone())
-        .add(tenant_id, &origin, merchant_name, &merchant_pubkey)
+        .add_merchant(
+            tenant_id,
+            &origin,
+            &merchant_pubkey,
+            merchant_name,
+            origin_name,
+        )
         .await?;
     Ok(Json(added))
 }
 
-/// DELETE /api/admin/customer-origins - stop new sign-ins from a merchant's orders app.
+/// DELETE /api/admin/customer-origins - stop new grants for one merchant of an origin, or stop
+/// new sign-ins from the origin altogether.
 pub async fn remove_customer_origin(
     State(auth_state): State<AuthState>,
     auth: UcanAuth,
@@ -2140,10 +2193,31 @@ pub async fn remove_customer_origin(
         return Err(ApiError::forbidden("Admin access required"));
     }
     let origin = normalize_app_origin(&req.origin)?;
+    let merchant_pubkey = req
+        .merchant_pubkey
+        .as_deref()
+        .map(normalize_merchant_pubkey)
+        .transpose()?;
     let pool = &auth_state.state.db;
     let tenant_id = customer_tenant_id(pool).await?;
-    let removed = CustomerAppOriginRepository::new(pool.clone())
-        .remove(tenant_id, &origin)
-        .await?;
+    let repo = CustomerAppOriginRepository::new(pool.clone());
+
+    let removed = match merchant_pubkey {
+        None => repo.remove(tenant_id, &origin).await?,
+        Some(merchant_pubkey) => {
+            match repo
+                .remove_merchant(tenant_id, &origin, &merchant_pubkey)
+                .await?
+            {
+                MerchantRemoval::Removed => true,
+                MerchantRemoval::NotListed => false,
+                MerchantRemoval::LastMerchant => {
+                    return Err(ApiError::conflict(
+                        "This is the origin's only merchant: remove the origin instead",
+                    ))
+                }
+            }
+        }
+    };
     Ok(Json(RemoveCustomerOriginResponse { removed }))
 }
