@@ -124,6 +124,13 @@ Keycast compose includes:
 
 It should not include a server or event-processor container.
 
+**The `keycast` service stops in 30 seconds** (`stop_grace_period: 30s`, set
+2026-11-30 in `docker-compose.synvya.yml` and the local `docker-compose.yml`).
+On SIGTERM Keycast drains the API for up to 15 s (`keycast/src/main.rs`);
+Docker's default of 10 s killed it part way, so a deploy or a restart cut off
+signings in flight. `docker compose stop keycast` logs `Graceful shutdown
+complete` when the drain finishes.
+
 ## 8. ALB Configuration
 
 ### 8.1 Target Group
