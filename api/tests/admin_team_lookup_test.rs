@@ -172,10 +172,16 @@ async fn test_search_aggregates_admin_emails() {
     let unique = Uuid::new_v4().to_string();
     let team_name = format!("Multi Admin {}", unique);
 
+    // Emails unique to this run: `(tenant_id, email)` is unique, and the users stay in
+    // the database after the test, so a fixed address fails a second run on the same database.
+    let admin1_email = format!("admin1-{}@example.com", unique);
+    let admin2_email = format!("admin2-{}@example.com", unique);
+    let member_email = format!("member-{}@example.com", unique);
+
     ensure_tenant(&pool, TENANT_A).await;
-    ensure_user_with_email(&pool, TENANT_A, &admin1, Some("admin1@example.com")).await;
-    ensure_user_with_email(&pool, TENANT_A, &admin2, Some("admin2@example.com")).await;
-    ensure_user_with_email(&pool, TENANT_A, &member, Some("member@example.com")).await;
+    ensure_user_with_email(&pool, TENANT_A, &admin1, Some(&admin1_email)).await;
+    ensure_user_with_email(&pool, TENANT_A, &admin2, Some(&admin2_email)).await;
+    ensure_user_with_email(&pool, TENANT_A, &member, Some(&member_email)).await;
 
     let team_repo = TeamRepository::new(pool.clone());
     let allowed_kinds_config = serde_json::to_value(AllowedKindsConfig::default()).unwrap();
@@ -204,10 +210,7 @@ async fn test_search_aggregates_admin_emails() {
     emails.sort();
     assert_eq!(
         emails,
-        vec![
-            "admin1@example.com".to_string(),
-            "admin2@example.com".to_string()
-        ],
+        vec![admin1_email.clone(), admin2_email.clone()],
         "admin emails must include both admins, deduped, and exclude the member"
     );
 
