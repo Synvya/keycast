@@ -201,8 +201,8 @@ Neither environment has a WAF rule for `/api/auth/magic-link`, which also sends 
 Keycast CI/CD remains Keycast-specific:
 
 1. build and test Keycast
-2. deploy Keycast to the matching EC2 environment
-3. verify Keycast health
+2. deploy Keycast to the matching EC2 environment: build the images, print `sqlx migrate info`, run the migrations with `docker compose run --rm migrate`, and only then recreate the `keycast` container. A failed migration prints its error in the job log and leaves the running Keycast in place
+3. verify Keycast health: `/health` within 60 seconds, or the job prints `docker compose ps -a` and the last 200 lines of the Keycast log
 
 This workflow should not build or deploy the Server.
 
