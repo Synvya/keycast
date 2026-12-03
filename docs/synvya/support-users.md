@@ -175,6 +175,8 @@ The `/support-access` endpoints target **fully-provisioned teams** — the exist
 
 The label-based filter is required because `connected_client_pubkey` is populated only when a NIP-46 client first connects; for a freshly minted authorization that has not yet been used, the column is `NULL`. The grant endpoint stamps `label = "support:{caller_pubkey_hex}"` so this filter unambiguously identifies the calling agent's own authorizations.
 
+**The grant also names its holder** in `authorizations.member_pubkey`. Removing a member from a team (`DELETE /api/teams/:id/users/:pubkey`, and this release when it removes the membership) revokes every grant on the team's keys that names them. `POST /teams/:id/keys/:pubkey/authorizations` names the caller when the request has no `label`: that is the caller's own signing session. A labelled grant is handed to a delegate, such as the always-on server's bunker, and names no holder, so it outlives the member who minted it. Grants minted before the column was filled name no holder and are left alone.
+
 **Response**:
 ```json
 {

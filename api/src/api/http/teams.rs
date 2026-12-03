@@ -11,9 +11,12 @@ use nostr_sdk::prelude::*;
 
 use sqlx::PgPool;
 
+use super::routes::AuthState;
 use crate::api::error::{ApiError, ApiResult};
 use crate::api::extractors::UcanAuth;
+use crate::handlers::http_rpc_handler::invalidate_handlers_for_bunker;
 use crate::state::{get_key_manager, get_secret_pool};
+use keycast_core::authorization_channel::AuthorizationCommand;
 use keycast_core::custom_permissions::{allowed_kinds::AllowedKindsConfig, AVAILABLE_PERMISSIONS};
 use keycast_core::repositories::{
     add_member_logged, record_owner_team_invitation, remove_member_logged,
@@ -268,15 +271,39 @@ pub async fn add_user(
     Ok(Json(team_user))
 }
 
+/// Stop revoked grants at once: drop each from the HTTP RPC cache and from the signer. The
+/// database write stands if the signer cannot be told; a restart loads the revoked state.
+pub(crate) async fn forget_revoked_bunkers(auth_state: &AuthState, bunker_pubkeys: &[String]) {
+    for bunker_pubkey in bunker_pubkeys {
+        invalidate_handlers_for_bunker(&auth_state.state.http_handler_cache, bunker_pubkey);
+        if let Some(tx) = &auth_state.auth_tx {
+            if let Err(e) = tx
+                .send(AuthorizationCommand::Remove {
+                    bunker_pubkey: bunker_pubkey.clone(),
+                })
+                .await
+            {
+                tracing::warn!(
+                    "Failed to notify signer of revocation for {}: {}",
+                    bunker_pubkey,
+                    e
+                );
+            }
+        }
+    }
+}
+
+/// Remove a member. The grants they hold on the team's keys are revoked with the membership.
 pub async fn remove_user(
     tenant: crate::api::tenant::TenantExtractor,
-    State(pool): State<PgPool>,
+    State(auth_state): State<AuthState>,
     UcanAuth {
         pubkey: user_pubkey_hex,
         ..
     }: UcanAuth,
     Path((team_id, user_pubkey)): Path<(i32, String)>,
 ) -> ApiResult<StatusCode> {
+    let pool = auth_state.state.db.clone();
     let tenant_id = tenant.0.id;
     verify_admin(&pool, &user_pubkey_hex, team_id, tenant_id).await?;
 
@@ -301,7 +328,7 @@ pub async fn remove_user(
 
     // Remove the team membership, on the team change log (Synvya: owner_team_events)
     let member_hex = removed_user_pubkey.to_hex();
-    remove_member_logged(
+    let revoked = remove_member_logged(
         &pool,
         &OwnerTeamEvent {
             tenant_id,
@@ -314,6 +341,15 @@ pub async fn remove_user(
         },
     )
     .await?;
+    if let Some(revoked) = revoked {
+        forget_revoked_bunkers(&auth_state, &revoked).await;
+        tracing::info!(
+            "Grants revoked on member removal: team={} member={} count={}",
+            team_id,
+            &member_hex[..8],
+            revoked.len()
+        );
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -495,9 +531,17 @@ pub async fn add_authorization(
     let relays =
         serde_json::to_value(&request.relays).map_err(|e| ApiError::bad_request(e.to_string()))?;
 
+    // Synvya: an unlabelled grant is the caller's own signing session, so it names the caller as
+    // its holder and removing them from the team revokes it. A labelled grant is handed to a
+    // delegate (the always-on server's bunker, an operator tool) and outlives whoever minted it.
+    let holder = match request.label {
+        None => Some(user_pubkey_hex.as_str()),
+        Some(_) => None,
+    };
+
     // Create authorization
     let authorization = auth_repo
-        .create(
+        .create_for_member(
             tenant_id,
             stored_key.id,
             request.policy_id,
@@ -507,6 +551,7 @@ pub async fn add_authorization(
             request.max_uses,
             request.expires_at,
             request.label.as_deref(),
+            holder,
         )
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;

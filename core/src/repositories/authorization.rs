@@ -177,9 +177,41 @@ impl AuthorizationRepository {
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
         label: Option<&str>,
     ) -> Result<Authorization, RepositoryError> {
+        self.create_for_member(
+            tenant_id,
+            stored_key_id,
+            policy_id,
+            secret_hash,
+            bunker_public_key,
+            relays,
+            max_uses,
+            expires_at,
+            label,
+            None,
+        )
+        .await
+    }
+
+    /// Create a new authorization held by a team member. `member_pubkey` names the holder, so
+    /// removing the member from the team revokes it. `None` is a credential handed to a
+    /// delegate, such as an always-on server, which outlives the member who minted it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_for_member(
+        &self,
+        tenant_id: i64,
+        stored_key_id: i32,
+        policy_id: i32,
+        secret_hash: &str,
+        bunker_public_key: &str,
+        relays: &serde_json::Value,
+        max_uses: Option<i32>,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        label: Option<&str>,
+        member_pubkey: Option<&str>,
+    ) -> Result<Authorization, RepositoryError> {
         sqlx::query_as::<_, Authorization>(
-            "INSERT INTO authorizations (tenant_id, stored_key_id, policy_id, secret_hash, bunker_public_key, relays, max_uses, expires_at, label, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW())
+            "INSERT INTO authorizations (tenant_id, stored_key_id, policy_id, secret_hash, bunker_public_key, relays, max_uses, expires_at, label, member_pubkey, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW())
              RETURNING id, tenant_id, stored_key_id, secret_hash, bunker_public_key, relays, policy_id, max_uses, expires_at, connected_client_pubkey, connected_at, label, created_at, updated_at, revoked_at, revoked_reason",
         )
         .bind(tenant_id)
@@ -191,6 +223,7 @@ impl AuthorizationRepository {
         .bind(max_uses)
         .bind(expires_at)
         .bind(label)
+        .bind(member_pubkey)
         .fetch_one(&self.pool)
         .await
         .map_err(Into::into)

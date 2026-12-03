@@ -384,10 +384,6 @@ pub fn api_routes(
         .route("/teams/:id", put(teams::update_team))
         .route("/teams/:id", delete(teams::delete_team))
         .route("/teams/:id/users", post(teams::add_user))
-        .route(
-            "/teams/:id/users/:user_public_key",
-            delete(teams::remove_user),
-        )
         .route("/teams/:id/keys", post(teams::add_key))
         .route("/teams/:id/keys/:pubkey", get(teams::get_key))
         .route("/teams/:id/keys/:pubkey", delete(teams::remove_key))
@@ -407,6 +403,14 @@ pub fn api_routes(
             delete(teams::revoke_invitation),
         )
         .with_state(pool.clone());
+
+    // Member removal revokes the member's grants, so it tells the signer (needs auth_tx)
+    let team_member_removal_route = Router::new()
+        .route(
+            "/teams/:id/users/:user_public_key",
+            delete(teams::remove_user),
+        )
+        .with_state(auth_state.clone());
 
     // Invitation routes (mixed auth: preview is public, accept requires auth)
     let invitation_preview_route = Router::new()
@@ -442,6 +446,7 @@ pub fn api_routes(
         .merge(signing_routes.layer(public_cors.clone()))
         .merge(nostr_rpc_routes.layer(public_cors.clone())) // NIP-46 RPC for OAuth apps
         .merge(team_routes.layer(auth_cors.clone())) // Team routes need credentials
+        .merge(team_member_removal_route.layer(auth_cors.clone()))
         .merge(invitation_preview_route.layer(auth_cors.clone())) // Auth CORS - token-gated but clients may send credentials
         .merge(invitation_accept_route.layer(auth_cors.clone())) // Auth - accept invite needs session
         .merge(discovery_route.layer(public_cors.clone()))

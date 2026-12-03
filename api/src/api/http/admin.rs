@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use secrecy::ExposeSecret;
 
 use super::routes::AuthState;
+use super::teams::forget_revoked_bunkers;
 use crate::api::error::{ApiError, ApiResult};
 use crate::api::extractors::UcanAuth;
 use crate::handlers::http_rpc_handler::invalidate_handlers_for_bunker;
@@ -1600,8 +1601,9 @@ pub async fn grant_team_support_access(
     };
 
     let auth_repo = AuthorizationRepository::new(pool.clone());
+    // The support admin holds it: removing them from the team revokes it.
     let authorization = auth_repo
-        .create(
+        .create_for_member(
             tenant_id,
             stored_key.id,
             policy_id,
@@ -1611,6 +1613,7 @@ pub async fn grant_team_support_access(
             None,
             Some(expires_at),
             Some(&label),
+            Some(caller.as_str()),
         )
         .await
         .map_err(|e| ApiError::internal(format!("Failed to create authorization: {}", e)))?;
@@ -1729,7 +1732,7 @@ pub async fn release_team_support_access(
     match team_repo.get_member(team_id, caller).await {
         Ok(member) if matches!(member.role, keycast_core::types::user::TeamUserRole::Member) => {
             // Synvya: on the team change log, so the store sees that support left.
-            remove_member_logged(
+            let revoked = remove_member_logged(
                 pool,
                 &OwnerTeamEvent {
                     tenant_id,
@@ -1743,6 +1746,7 @@ pub async fn release_team_support_access(
             )
             .await
             .map_err(|e| ApiError::internal(format!("Failed to remove member: {}", e)))?;
+            forget_revoked_bunkers(&auth_state, revoked.as_deref().unwrap_or_default()).await;
             removed_membership = true;
         }
         Ok(_) => {

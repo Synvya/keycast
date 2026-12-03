@@ -212,12 +212,17 @@ pub async fn add_member_logged(
     Ok(member)
 }
 
-/// Remove a member and log it with the role they had, in one transaction. False, and no row, when
-/// they were not a member. `event.role` is ignored.
+/// Remove a member, revoke the grants they hold on the team's keys, and log it with the role they
+/// had, in one transaction. Answers the revoked bunker keys, which the caller must drop from the
+/// signer and the HTTP RPC cache. `None`, and no change, when they were not a member.
+/// `event.role` is ignored.
+///
+/// Only a grant that names its holder (`authorizations.member_pubkey`) is revoked. A grant with
+/// no holder, minted for a delegate or before the column existed, is left alone.
 pub async fn remove_member_logged(
     pool: &PgPool,
     event: &OwnerTeamEvent<'_>,
-) -> Result<bool, RepositoryError> {
+) -> Result<Option<Vec<String>>, RepositoryError> {
     let mut tx = pool.begin().await?;
     let role: Option<String> = sqlx::query_scalar(
         "DELETE FROM team_users WHERE team_id = $1 AND user_pubkey = $2 RETURNING role",
@@ -227,8 +232,24 @@ pub async fn remove_member_logged(
     .fetch_optional(&mut *tx)
     .await?;
     let Some(role) = role else {
-        return Ok(false);
+        return Ok(None);
     };
+    let revoked_bunkers: Vec<String> = sqlx::query_scalar(
+        "UPDATE authorizations a
+         SET revoked_at = NOW(), revoked_reason = 'team_member_removed', updated_at = NOW()
+         FROM stored_keys sk
+         WHERE a.stored_key_id = sk.id
+           AND sk.team_id = $1
+           AND a.tenant_id = $2
+           AND a.member_pubkey = $3
+           AND a.revoked_at IS NULL
+         RETURNING a.bunker_public_key",
+    )
+    .bind(event.team_id)
+    .bind(event.tenant_id)
+    .bind(event.member_pubkey)
+    .fetch_all(&mut *tx)
+    .await?;
     record_owner_team_event(
         &mut *tx,
         &OwnerTeamEvent {
@@ -238,7 +259,7 @@ pub async fn remove_member_logged(
     )
     .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(Some(revoked_bunkers))
 }
 
 /// One entry of the log, as the admin API answers it.
