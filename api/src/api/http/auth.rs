@@ -45,6 +45,20 @@ pub fn token_expiry_seconds() -> i64 {
         .unwrap_or(DEFAULT_TOKEN_EXPIRY_HOURS * 3600)
 }
 
+/// Synvya: a customer-tenant session is a working day, so a buyer signs in by email link
+/// once a day, not once in every 24 hours that runs into the next morning.
+const DEFAULT_CUSTOMER_TOKEN_EXPIRY_HOURS: i64 = 10;
+
+/// The session length on the customer tenant. Uses `CUSTOMER_TOKEN_EXPIRY_SECONDS` if set,
+/// otherwise 10 hours. The owner tenant keeps [`token_expiry_seconds`].
+pub fn customer_token_expiry_seconds() -> i64 {
+    std::env::var("CUSTOMER_TOKEN_EXPIRY_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &i64| *v > 0)
+        .unwrap_or(DEFAULT_CUSTOMER_TOKEN_EXPIRY_HOURS * 3600)
+}
+
 pub(crate) fn format_session_cookie(token: &str, max_age: i64, secure: bool) -> String {
     let secure_flag = if secure { "; Secure" } else { "" };
     format!(

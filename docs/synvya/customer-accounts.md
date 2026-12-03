@@ -110,7 +110,7 @@ The orders app's landing page reads `token` from its URL and posts it. POST only
 { "success": true, "session_token": "<token>", "expires_in": <seconds>, "authorization": { "bunker_url": "…" } }
 ```
 
-`expires_in` is the usual session length (`token_expiry_seconds`); `authorization` is present only with a grant.
+`expires_in` is the customer session length, 10 hours (`customer_token_expiry_seconds`, `CUSTOMER_TOKEN_EXPIRY_SECONDS`); the owner tenant keeps 24 hours. A team grant's token lasts as long. `authorization` is present only with a grant.
 
 **The session is a Bearer token the app keeps.** The orders app is on a different site from the customer hostname, so a Keycast cookie would not be sent (Safari blocks it outright). Verify sets no cookie; the app sends `Authorization: Bearer <session_token>` on every call. The token never goes in a URL or a log.
 

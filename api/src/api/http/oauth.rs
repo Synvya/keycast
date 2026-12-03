@@ -2638,6 +2638,7 @@ async fn handle_authorization_code_grant(
             previous_auth_id,
             is_headless,
             policy_id: None,
+            session_seconds: None,
         },
         auth_state,
     )
@@ -2660,6 +2661,8 @@ pub(crate) struct CreateAuthorizationParams<'a> {
     pub(crate) is_headless: bool,
     /// The policy to grant, when it does not come from the scope
     pub(crate) policy_id: Option<i32>,
+    /// The session length, when it is not the usual one (the customer tenant's)
+    pub(crate) session_seconds: Option<i64>,
 }
 
 /// Common function to create OAuth authorization and generate TokenResponse
@@ -2688,7 +2691,9 @@ pub(crate) async fn create_oauth_authorization(
         previous_auth_id,
         is_headless,
         policy_id,
+        session_seconds,
     } = params;
+    let session_seconds = session_seconds.unwrap_or_else(token_expiry_seconds);
     let pool = &auth_state.state.db;
     let key_manager = auth_state.state.key_manager.as_ref();
 
@@ -2781,7 +2786,7 @@ pub(crate) async fn create_oauth_authorization(
 
     // Generate server-signed UCAN for REST RPC API access (after bunker key derivation)
     // is_headless enables first_party fact for account deletion authorization
-    let access_token = super::auth::generate_server_signed_ucan(
+    let access_token = super::auth::generate_server_signed_ucan_with_lifetime(
         &nostr_sdk::PublicKey::from_hex(user_pubkey)
             .map_err(|e| OAuthError::InvalidRequest(format!("Invalid public key: {}", e)))?,
         tenant_id,
@@ -2791,6 +2796,7 @@ pub(crate) async fn create_oauth_authorization(
         &auth_state.state.server_keys,
         is_headless, // first_party fact for headless flow tokens
         None,
+        session_seconds as u64,
     )
     .await
     .map_err(|e| OAuthError::InvalidRequest(format!("UCAN generation failed: {:?}", e)))?;
@@ -2940,7 +2946,7 @@ pub(crate) async fn create_oauth_authorization(
         bunker_url,
         access_token: Some(access_token),
         token_type: "Bearer".to_string(),
-        expires_in: token_expiry_seconds(), // UCAN expiry in seconds
+        expires_in: session_seconds, // UCAN expiry in seconds
         scope: Some(scope.to_string()),
         policy: policy_info,
         authorization_handle: Some(authorization_handle),

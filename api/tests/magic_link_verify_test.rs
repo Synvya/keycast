@@ -309,7 +309,9 @@ async fn test_first_click_creates_the_account_and_a_key() {
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.raw);
     assert_eq!(answer.body["success"], true);
     assert!(answer.body["session_token"].is_string());
-    assert!(answer.body["expires_in"].as_i64().unwrap() > 0);
+    // A customer session is 10 hours, not the owner tenant's 24.
+    assert_eq!(answer.body["expires_in"], 36000);
+    assert_lifetime_is_about(answer.body["session_token"].as_str().unwrap(), 36000);
     assert!(answer.body.get("authorization").is_none());
     assert!(!answer.set_cookie, "Customers get no cookie");
 
@@ -615,6 +617,21 @@ async fn test_sign_in_naming_the_apps_merchant_gets_a_working_grant() {
     assert_eq!(
         encrypt_order_to(&app, session, customer, merchant).await,
         StatusCode::OK
+    );
+    // The grant's token lasts the customer session, as the answer says.
+    assert_eq!(answer.body["expires_in"], 36000);
+    assert_lifetime_is_about(session, 36000);
+}
+
+/// The token's own expiry is `seconds` from now, within a minute.
+fn assert_lifetime_is_about(token: &str, seconds: u64) {
+    let ucan = ucan::Ucan::try_from_token_string(token).expect("a UCAN");
+    let expires_at = *ucan.expires_at();
+    let now = Utc::now().timestamp() as u64;
+    let lifetime = expires_at.saturating_sub(now);
+    assert!(
+        lifetime + 60 >= seconds && lifetime <= seconds,
+        "lifetime {lifetime}, want about {seconds}"
     );
 }
 

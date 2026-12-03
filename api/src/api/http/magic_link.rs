@@ -2,9 +2,8 @@
 // ABOUTME: Requesting a link never creates an account and answers the same for any email
 
 use super::auth::{
-    delete_account, generate_secure_token, generate_server_signed_ucan,
-    generate_server_signed_ucan_with_lifetime, token_expiry_seconds, AuthError,
-    DeleteAccountResponse,
+    customer_token_expiry_seconds, delete_account, generate_secure_token,
+    generate_server_signed_ucan_with_lifetime, AuthError, DeleteAccountResponse,
 };
 use super::buyer_teams::{create_team_grant, TeamGrantError, TeamGrantRequest};
 use super::oauth::{create_oauth_authorization, CreateAuthorizationParams};
@@ -698,6 +697,7 @@ pub async fn verify_magic_link(
                     previous_auth_id: None,
                     is_headless: false,
                     policy_id: Some(policy_id),
+                    session_seconds: Some(customer_token_expiry_seconds()),
                 },
                 auth_state.clone(),
             )
@@ -716,7 +716,7 @@ pub async fn verify_magic_link(
         None => {
             let pubkey = PublicKey::from_hex(&pubkey_hex)
                 .map_err(|e| AuthError::Internal(format!("Invalid pubkey: {}", e)))?;
-            let session_token = generate_server_signed_ucan(
+            let session_token = generate_server_signed_ucan_with_lifetime(
                 &pubkey,
                 tenant_id,
                 &link.email,
@@ -725,6 +725,7 @@ pub async fn verify_magic_link(
                 &auth_state.state.server_keys,
                 false,
                 None,
+                customer_token_expiry_seconds() as u64,
             )
             .await?;
             (session_token, None)
@@ -734,7 +735,7 @@ pub async fn verify_magic_link(
     Ok(Json(VerifyMagicLinkResponse {
         success: true,
         session_token,
-        expires_in: token_expiry_seconds(),
+        expires_in: customer_token_expiry_seconds(),
         authorization,
     })
     .into_response())
@@ -778,7 +779,7 @@ async fn verify_with_team_grant(
     Ok(Json(VerifyMagicLinkResponse {
         success: true,
         session_token: created.session_token,
-        expires_in: token_expiry_seconds(),
+        expires_in: customer_token_expiry_seconds(),
         authorization: Some(VerifiedAuthorization {
             bunker_url: created.bunker_url,
         }),

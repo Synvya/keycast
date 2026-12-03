@@ -2,7 +2,9 @@
 // ABOUTME: Customer routes for the buyer app, admin routes for Synvya Server, and the team grant
 
 use super::admin::{customer_tenant_id, is_full_admin, is_support_admin};
-use super::auth::{generate_secure_token, generate_server_signed_ucan, token_expiry_seconds};
+use super::auth::{
+    customer_token_expiry_seconds, generate_secure_token, generate_server_signed_ucan_with_lifetime,
+};
 use super::confirmations::{parse_body, require_confirmation, ConfirmedChange};
 use super::magic_link::{allowed_app_url, merchant_for_grant, normalize_email, CommerceGrant};
 use super::routes::AuthState;
@@ -439,7 +441,7 @@ pub(super) async fn create_team_grant(
     let redirect_origin = Url::parse(request.redirect_uri)
         .map(|url| url.origin().ascii_serialization())
         .unwrap_or_else(|_| request.redirect_uri.to_string());
-    let session_token = generate_server_signed_ucan(
+    let session_token = generate_server_signed_ucan_with_lifetime(
         &member,
         request.tenant_id,
         request.member_email,
@@ -448,6 +450,7 @@ pub(super) async fn create_team_grant(
         &auth_state.state.server_keys,
         false,
         None,
+        customer_token_expiry_seconds() as u64,
     )
     .await
     .map_err(|e| TeamGrantError::Internal(format!("{:?}", e)))?;
@@ -1155,7 +1158,7 @@ pub async fn grant_on_team_key(
         role: created.role,
         permission: created.permission.to_string(),
         session_token: created.session_token,
-        expires_in: token_expiry_seconds(),
+        expires_in: customer_token_expiry_seconds(),
         authorization: TeamGrantAuthorization {
             bunker_url: created.bunker_url,
         },
