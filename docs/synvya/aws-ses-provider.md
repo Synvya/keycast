@@ -57,6 +57,7 @@ pub trait EmailSender: Send + Sync {
 
 - Templates are hardcoded HTML/text strings in Rust (not external template files)
 - Click tracking and open tracking are **disabled** for security-sensitive emails
+- On SES, every link carries `ses:no-track`, so SES does not rewrite it through its redirect host. Every link in these emails holds a token. SES applies the account's default configuration set when a send names none, so the attribute keeps the links clean whatever that set says (test `no_track_tests` in `email_service.rs`)
 - From address configurable via `FROM_EMAIL` (default: `noreply@divine.video`) and `FROM_NAME` (default: `Synvya`)
 - Base URL for links configurable via `BASE_URL` (verification/reset) and `APP_URL` (claim)
 - Brand color: `#00B488`

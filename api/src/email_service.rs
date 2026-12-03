@@ -150,11 +150,11 @@ fn basic_email_html(
     <h2 style="text-align:center; margin:0 0 16px; font-size:20px; font-weight:600;">{heading_esc}</h2>
     <p style="text-align:center; color:#444; font-size:15px; line-height:1.5; margin:0 12px 28px;">{intro_esc}</p>
     <div style="margin:0 0 28px; text-align:center;">
-      <a href="{url_esc}" style="display:inline-block; background:#00B488; color:#fff; padding:14px 36px; text-decoration:none; border-radius:8px; font-weight:600; font-size:15px;">{cta_label_esc}</a>
+      <a ses:no-track href="{url_esc}" style="display:inline-block; background:#00B488; color:#fff; padding:14px 36px; text-decoration:none; border-radius:8px; font-weight:600; font-size:15px;">{cta_label_esc}</a>
     </div>
     <p style="color:#666; font-size:13px; text-align:center; line-height:1.5; margin:0 8px;">
       Or copy and paste this link into your browser:<br>
-      <a href="{url_esc}" style="color:#00B488; word-break:break-all;">{url_esc}</a>
+      <a ses:no-track href="{url_esc}" style="color:#00B488; word-break:break-all;">{url_esc}</a>
     </p>
     <p style="color:#999; font-size:12px; text-align:center; margin-top:28px;">{footer_esc}</p>
   </div>
@@ -250,11 +250,11 @@ fn claim_email_html(
       {avatar_html}{name_html}<div style="color:#444; font-size:14px;">Claim your login for <strong>{recipient_esc}</strong>.</div>
     </div>
     <div style="margin:28px 0; text-align:center;">
-      <a href="{url_esc}" style="display:inline-block; background:#00B488; color:#fff; padding:14px 36px; text-decoration:none; border-radius:8px; font-weight:600; font-size:15px;">Claim Your Account</a>
+      <a ses:no-track href="{url_esc}" style="display:inline-block; background:#00B488; color:#fff; padding:14px 36px; text-decoration:none; border-radius:8px; font-weight:600; font-size:15px;">Claim Your Account</a>
     </div>
     <p style="color:#666; font-size:13px; text-align:center; line-height:1.5; margin:0 8px;">
       Or copy and paste this link into your browser:<br>
-      <a href="{url_esc}" style="color:#00B488; word-break:break-all;">{url_esc}</a>
+      <a ses:no-track href="{url_esc}" style="color:#00B488; word-break:break-all;">{url_esc}</a>
     </p>
     <p style="color:#999; font-size:12px; text-align:center; margin-top:28px;">
       This link will expire in 7 days. If you didn't request this, you can safely ignore this email.
@@ -376,11 +376,11 @@ fn team_invite_html(
       </table>
     </div>
     <div style="margin:28px 0; text-align:center;">
-      <a href="{url_esc}" style="display:inline-block; background:#00B488; color:#fff; padding:14px 36px; text-decoration:none; border-radius:8px; font-weight:600; font-size:15px;">Accept Invitation</a>
+      <a ses:no-track href="{url_esc}" style="display:inline-block; background:#00B488; color:#fff; padding:14px 36px; text-decoration:none; border-radius:8px; font-weight:600; font-size:15px;">Accept Invitation</a>
     </div>
     <p style="color:#666; font-size:13px; text-align:center; line-height:1.5; margin:0 8px;">
       Or copy and paste this link into your browser:<br>
-      <a href="{url_esc}" style="color:#00B488; word-break:break-all;">{url_esc}</a>
+      <a ses:no-track href="{url_esc}" style="color:#00B488; word-break:break-all;">{url_esc}</a>
     </p>
     <p style="color:#999; font-size:12px; text-align:center; margin-top:28px;">
       This invitation expires in 7 days. If you didn't expect this email, you can safely ignore it.
@@ -432,7 +432,7 @@ fn delete_account_html(link: &str, merchant_name: &str) -> String {
 <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #1a1a1a; max-width: 480px; margin: 0 auto; padding: 24px;">
   <h1 style="font-size: 20px;">Delete your {merchant_name} account</h1>
   <p>This removes your account and cancels your subscriptions. It cannot be undone.</p>
-  <p><a href="{link}" style="display: inline-block; background: #1a1a1a; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px;">Delete my account</a></p>
+  <p><a ses:no-track href="{link}" style="display: inline-block; background: #1a1a1a; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px;">Delete my account</a></p>
   <p style="color: #666666; font-size: 14px;">This link works once and expires in 15 minutes.</p>
   <p style="color: #666666; font-size: 14px;">If you did not ask for it, you can ignore this email and nothing will change.</p>
 </body>
@@ -458,7 +458,7 @@ fn confirmation_html(link: &str, what: &str) -> String {
 <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #1a1a1a; max-width: 480px; margin: 0 auto; padding: 24px;">
   <h1 style="font-size: 20px;">Confirm the change</h1>
   <p>You asked to {what}. Confirm it to go on.</p>
-  <p><a href="{link}" style="display: inline-block; background: #1a1a1a; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px;">Confirm</a></p>
+  <p><a ses:no-track href="{link}" style="display: inline-block; background: #1a1a1a; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px;">Confirm</a></p>
   <p style="color: #666666; font-size: 14px;">This link works once and expires in 10 minutes.</p>
   <p style="color: #666666; font-size: 14px;">If you did not ask for this, ignore this email and nothing will change.</p>
 </body>
@@ -486,7 +486,7 @@ fn magic_link_html(link: &str, merchant_name: &str) -> String {
 <html>
 <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #1a1a1a; max-width: 480px; margin: 0 auto; padding: 24px;">
   <h1 style="font-size: 20px;">Sign in to {merchant_name}</h1>
-  <p><a href="{link}" style="display: inline-block; background: #1a1a1a; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px;">Sign in</a></p>
+  <p><a ses:no-track href="{link}" style="display: inline-block; background: #1a1a1a; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px;">Sign in</a></p>
   <p style="color: #666666; font-size: 14px;">This link works once and expires in 15 minutes.</p>
   <p style="color: #666666; font-size: 14px;">If you did not ask for it, you can ignore this email.</p>
 </body>
@@ -1491,5 +1491,54 @@ mod magic_link_email_tests {
         let html = magic_link_html("https://a.example.com/?a=1&b=2", "<b>name</b>");
         assert!(html.contains("a=1&amp;b=2"));
         assert!(!html.contains("<b>name</b>"));
+    }
+}
+
+/// Synvya: every link in these emails carries a token. SES click tracking rewrites a link
+/// through its own redirect host unless the anchor has `ses:no-track`, and it applies
+/// whatever the account's default configuration set says, so each anchor opts out itself.
+#[cfg(test)]
+mod no_track_tests {
+    use super::*;
+
+    const URL: &str = "https://b2b-auth.example.com/verify?token=abc";
+
+    fn every_html_email() -> Vec<String> {
+        vec![
+            verification_email_html(URL),
+            password_reset_html(URL),
+            claim_email_html(URL, "a@example.com", None, None),
+            claim_email_html(
+                URL,
+                "a@example.com",
+                Some("Kraft"),
+                Some("https://img.example.com/p.png"),
+            ),
+            team_invite_html(
+                "Kraft",
+                None,
+                "Ana",
+                "a@example.com",
+                "admin",
+                Utc::now(),
+                URL,
+            ),
+            delete_account_html(URL, "example.com"),
+            confirmation_html(URL, "invite a member"),
+            magic_link_html(URL, "example.com"),
+        ]
+    }
+
+    #[test]
+    fn test_every_link_opts_out_of_click_tracking() {
+        for html in every_html_email() {
+            let anchors = html.matches("<a ").count();
+            assert!(anchors > 0, "an email with no link: {html}");
+            assert_eq!(
+                html.matches("<a ses:no-track ").count(),
+                anchors,
+                "a link without ses:no-track: {html}"
+            );
+        }
     }
 }
