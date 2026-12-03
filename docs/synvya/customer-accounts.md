@@ -9,7 +9,7 @@ Passwordless customer accounts in Keycast: sign-in by email link, a commerce per
 **System context:**
 - [Cross-repo: Customer Accounts](https://github.com/Synvya/docs/blob/main/02-auth-and-identity/architecture/customer-accounts.md) — who does what across the orders app, Keycast and Synvya Server. **The orders app team works from that document.**
 - [Orders PRD](https://github.com/Synvya/docs/blob/main/06-domains-and-services/specs/prd-orders.md) §8 and §13 (`[OR-8]`, `[OR-19]` – `[OR-22]`).
-- [Order of work](https://github.com/Synvya/docs/blob/main/02-auth-and-identity/internal/todo-keycast-customer-accounts.md).
+- [What shipped](https://github.com/Synvya/docs/blob/main/06-domains-and-services/internal/stores-shipped-entries.md) (§3, the Keycast customer-accounts stages).
 
 **Verified against:** `alejandro-dev` at `e145dac` (2026-11-03). The running-server checks (`tests/qa`, the scripted flows) were last run at `a4c5890`, before #102; the staging checks in §12 are #102's first run on a server.
 

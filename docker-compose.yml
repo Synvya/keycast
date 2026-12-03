@@ -81,6 +81,10 @@ services:
     build:
       context: .
     command: unified
+    # Synvya: the local server's name reaches the host, where synvya-server
+    # listens, for the customer deletion notices (SYNVYA_SERVER_DELETION_URL).
+    extra_hosts:
+      - "server.local.synvya.com:host-gateway"
     ports:
       - "3000:3000"
       - "5172:5173"
@@ -130,6 +134,9 @@ services:
       # person's key (docs/synvya/staff-challenge.md). .env.local lists the
       # local account app. Empty signs nothing.
       STAFF_CHALLENGE_ORIGINS: ${STAFF_CHALLENGE_ORIGINS:-}
+      # Synvya Server's customer deletion route. Empty keeps the notices in
+      # customer_deletion_notices. .env.local points it at the local server.
+      SYNVYA_SERVER_DELETION_URL: ${SYNVYA_SERVER_DELETION_URL:-}
       WEB_BUILD_DIR: /app/web
       SERVER_NSEC: ${SERVER_NSEC:?error}
       REDIS_URL: redis://redis:6379

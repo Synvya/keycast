@@ -28,6 +28,9 @@ if [ "$ENV" = "staging" ]; then
     KMS_KEY_ID=alias/keycast-master-key
     INVITE_BASE_URL=https://account.staging.synvya.com
     PASSWORD_RESET_BASE_URL=https://account.staging.synvya.com
+    # Customer deletion notices go here (docs/synvya/customer-accounts.md §9).
+    # The server checks the NIP-98 `u` tag against this exact URL.
+    SYNVYA_SERVER_DELETION_URL=https://server.staging.synvya.com/api/keycast/customer-deletions
     ADMIN_BASE_URL=https://admin.staging.synvya.com
     BUNKER_RELAYS=wss://relay.staging.synvya.com
     VITE_NDK_EXPLICIT_RELAYS=wss://relay.staging.synvya.com
@@ -44,6 +47,9 @@ elif [ "$ENV" = "production" ]; then
     KMS_KEY_ID=alias/synvya-production-keycast-masterkey
     INVITE_BASE_URL=https://account.synvya.com
     PASSWORD_RESET_BASE_URL=https://account.synvya.com
+    # Empty while customer accounts are off: notices wait in the table. Set to
+    # https://server.synvya.com/api/keycast/customer-deletions with them.
+    SYNVYA_SERVER_DELETION_URL=
     ADMIN_BASE_URL=https://admin.synvya.com
     BUNKER_RELAYS=wss://relay.synvya.com
     VITE_NDK_EXPLICIT_RELAYS=wss://relay.synvya.com
@@ -78,6 +84,7 @@ BASE_URL=https://$DOMAIN
 APP_URL=https://$DOMAIN
 INVITE_BASE_URL=$INVITE_BASE_URL
 PASSWORD_RESET_BASE_URL=$PASSWORD_RESET_BASE_URL
+SYNVYA_SERVER_DELETION_URL=$SYNVYA_SERVER_DELETION_URL
 ADMIN_BASE_URL=$ADMIN_BASE_URL
 VITE_DOMAIN=https://$DOMAIN
 FROM_EMAIL=noreply@synvya.com
