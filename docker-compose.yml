@@ -169,6 +169,11 @@ services:
       # gets sent to production. Prod values come from
       # keycast/scripts/load-secrets.sh.
       ADMIN_BASE_URL: ${ADMIN_BASE_URL:-http://admin.local.synvya.com:5275}
+      # The staff invitation link's host (api/src/api/http/teams.rs): the
+      # merchant portal, which serves /accept-invite. Without it the link falls
+      # back to BASE_URL, Keycast itself, which answers 404. Staging and
+      # production set it in keycast/scripts/load-secrets.sh.
+      INVITE_BASE_URL: ${INVITE_BASE_URL:-http://account.local.synvya.com:5273}
       # DISABLE_EMAILS: ${DISABLE_EMAILS:-}
       # Server configuration
       PORT: ${PORT:-3000}
