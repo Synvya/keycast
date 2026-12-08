@@ -128,6 +128,19 @@ fn inject_runtime_env(html: &str) -> String {
     }
 }
 
+/// The request headers a cross-origin caller may send. Safari adds
+/// `Cache-Control: no-cache` and `Pragma: no-cache` to a fetch after a reload
+/// or while Web Inspector disables caches; without them in the list its
+/// preflight fails and the request is never sent.
+fn cors_allowed_headers() -> [axum::http::HeaderName; 4] {
+    [
+        axum::http::header::CONTENT_TYPE,
+        axum::http::header::AUTHORIZATION,
+        axum::http::header::CACHE_CONTROL,
+        axum::http::header::PRAGMA,
+    ]
+}
+
 fn origin_is_allowed(origin: &str, allowed_origins: &str, allow_localhost: bool) -> bool {
     if allow_localhost && (origin.starts_with("http://localhost:") || origin == "http://localhost")
     {
@@ -691,20 +704,14 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
             axum::http::Method::PUT,
             axum::http::Method::DELETE,
         ])
-        .allow_headers([
-            axum::http::header::CONTENT_TYPE,
-            axum::http::header::AUTHORIZATION,
-        ])
+        .allow_headers(cors_allowed_headers())
         .allow_credentials(true)
         .max_age(std::time::Duration::from_secs(86400));
 
     let public_cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
-        .allow_headers([
-            axum::http::header::CONTENT_TYPE,
-            axum::http::header::AUTHORIZATION,
-        ])
+        .allow_headers(cors_allowed_headers())
         .allow_credentials(false)
         .max_age(std::time::Duration::from_secs(86400));
 
@@ -1101,6 +1108,14 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
 mod tests {
     use super::*;
     use serial_test::serial;
+
+    #[test]
+    fn cors_allows_safari_no_cache_headers() {
+        let names: Vec<String> = cors_allowed_headers().iter().map(|h| h.to_string()).collect();
+        for want in ["content-type", "authorization", "cache-control", "pragma"] {
+            assert!(names.iter().any(|n| n == want), "missing {want}");
+        }
+    }
 
     #[test]
     #[serial]

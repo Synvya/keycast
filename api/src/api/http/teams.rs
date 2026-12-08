@@ -1041,13 +1041,21 @@ pub async fn preview_invitation(
     .await
     .map_err(|e| ApiError::internal(format!("Failed to load team key: {}", e)))?;
 
-    // Resolve inviter display name and email
-    let inviter_name = resolve_display_name(&pool, &invitation.invited_by, tenant_id).await;
+    // Resolve inviter display name and email. The invitee reads the name, so a
+    // known email beats the pubkey prefix when the inviter set no name.
     let user_repo = UserRepository::new(pool.clone());
     let invited_by_email = user_repo
         .get_email(&invitation.invited_by, tenant_id)
         .await
         .ok();
+    let inviter_name = match (
+        resolve_set_name(&pool, &invitation.invited_by, tenant_id).await,
+        invited_by_email.as_ref(),
+    ) {
+        (Some(name), _) => name,
+        (None, Some(email)) if !email.is_empty() => email.clone(),
+        (None, _) => pubkey_prefix(&invitation.invited_by),
+    };
 
     Ok(Json(InvitationPreview {
         team_name: team.name,
@@ -1138,6 +1146,13 @@ pub async fn accept_invitation(
 
 /// Resolve a pubkey to a display name, falling back to truncated pubkey.
 async fn resolve_display_name(pool: &PgPool, pubkey: &str, tenant_id: i64) -> String {
+    resolve_set_name(pool, pubkey, tenant_id)
+        .await
+        .unwrap_or_else(|| pubkey_prefix(pubkey))
+}
+
+/// The display name or username the person set, if any.
+async fn resolve_set_name(pool: &PgPool, pubkey: &str, tenant_id: i64) -> Option<String> {
     let result: Option<(Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT display_name, username FROM users WHERE pubkey = $1 AND tenant_id = $2",
     )
@@ -1148,10 +1163,14 @@ async fn resolve_display_name(pool: &PgPool, pubkey: &str, tenant_id: i64) -> St
     .unwrap_or(None);
 
     match result {
-        Some((Some(display_name), _)) if !display_name.is_empty() => display_name,
-        Some((_, Some(username))) if !username.is_empty() => username,
-        _ => format!("{}…", &pubkey[..8]),
+        Some((Some(display_name), _)) if !display_name.is_empty() => Some(display_name),
+        Some((_, Some(username))) if !username.is_empty() => Some(username),
+        _ => None,
     }
+}
+
+fn pubkey_prefix(pubkey: &str) -> String {
+    format!("{}…", &pubkey[..8.min(pubkey.len())])
 }
 
 #[cfg(test)]
