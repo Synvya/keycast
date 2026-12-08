@@ -1111,7 +1111,10 @@ mod tests {
 
     #[test]
     fn cors_allows_safari_no_cache_headers() {
-        let names: Vec<String> = cors_allowed_headers().iter().map(|h| h.to_string()).collect();
+        let names: Vec<String> = cors_allowed_headers()
+            .iter()
+            .map(|h| h.to_string())
+            .collect();
         for want in ["content-type", "authorization", "cache-control", "pragma"] {
             assert!(names.iter().any(|n| n == want), "missing {want}");
         }
