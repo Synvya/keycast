@@ -76,6 +76,64 @@ fn run_migrations() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `keycast --purge-test-customers <pattern> [--dry-run]`: remove the customer-tenant people
+/// whose email matches, as `api/src/test_customers.rs` says, print a line for each, and exit.
+fn run_purge_test_customers() -> Result<(), Box<dyn std::error::Error>> {
+    use keycast_api::test_customers;
+
+    let args: Vec<String> = env::args().collect();
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let pattern = args
+        .iter()
+        .skip_while(|a| *a != "--purge-test-customers")
+        .nth(1)
+        .filter(|a| !a.starts_with("--"))
+        .ok_or("usage: keycast --purge-test-customers <pattern> [--dry-run]")?;
+    if let Some(refusal) =
+        test_customers::refusal_for_env(&env::var("NODE_ENV").unwrap_or_default())
+    {
+        return Err(refusal.into());
+    }
+    let like = test_customers::like_pattern(pattern)?;
+    let domain = keycast_api::api::tenant::customer_tenant_domain()
+        .ok_or("refused: CUSTOMER_TENANT_DOMAIN is not set")?;
+    let database_url = env::var("DATABASE_URL").map_err(|_| "DATABASE_URL must be set")?;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let failed = rt.block_on(async {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url)
+            .await?;
+        let tenant = keycast_api::api::tenant::get_tenant_by_domain(&pool, &domain)
+            .await
+            .map_err(|_| format!("refused: no customer tenant for {domain}"))?;
+        let lines = test_customers::purge(&pool, tenant.id, &like, dry_run).await?;
+        for line in &lines {
+            println!("{line}");
+        }
+        let count = |f: fn(&test_customers::Outcome) -> bool| {
+            lines.iter().filter(|l| f(&l.outcome)).count()
+        };
+        let removed = count(|o| matches!(o, test_customers::Outcome::Removed));
+        let would = count(|o| matches!(o, test_customers::Outcome::WouldRemove));
+        let kept = count(|o| matches!(o, test_customers::Outcome::Kept { .. }));
+        let failed = count(|o| matches!(o, test_customers::Outcome::Failed(_)));
+        println!(
+            "{pattern}: {} matched, {removed} removed, {would} would be removed, {kept} kept, {failed} failed",
+            lines.len()
+        );
+        pool.close().await;
+        Ok::<_, Box<dyn std::error::Error>>(failed)
+    })?;
+    if failed > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 /// Inject runtime environment variables into HTML via window.__ENV__
 /// Injects a <script> tag before </head> with runtime config
 fn inject_runtime_env(html: &str) -> String {
@@ -377,6 +435,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }));
 
     dotenv().ok();
+
+    // Synvya: remove walk people from a local customer tenant, then exit
+    if std::env::args().any(|arg| arg == "--purge-test-customers") {
+        return run_purge_test_customers();
+    }
 
     // Check for --migrate flag (run migrations and exit)
     if std::env::args().any(|arg| arg == "--migrate") {

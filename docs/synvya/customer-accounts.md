@@ -397,3 +397,29 @@ A buyer team's key publishes a `kind:10050` (NIP-17 inbox relays), so a store's 
 **The record.** `customer_team_inbox` (`stored_key_id` primary key, `relays` as published, comma-joined, `event_id`, `published_at`). A team whose row holds the configured list is skipped, so the sweep decrypts a team key only when the list changed or the team has never been published. Migration `20261124000000_add_customer_team_inbox.sql`; code `api/src/team_inbox.rs`.
 
 **Failure.** Publishing is best effort and never fails the team's creation. A publish that no relay accepts writes no row, so the next start tries again, and a warning names the team key.
+
+## 17. Removing test people from a local customer tenant
+
+Synvya. Each local run of `make b2b-walks` signs in new people (`walk-buyer-<stamp>@example.test`, `walk-invited-<stamp>@example.test`, `walk-colleague-<stamp>@example.test`) and closes their buyer accounts. Their users, keys and sign-in tokens stay in the customer tenant. This command removes them inside Keycast's own code, never with `psql` (issue #109).
+
+**The command.** `keycast --purge-test-customers <pattern> [--dry-run]`, run where the binary and `DATABASE_URL` are, such as `docker exec keycast-unified keycast --purge-test-customers 'walk-*@example.test'`. It runs and exits; it does not start the service.
+
+**What it refuses.** It exits with an error and changes nothing when:
+
+- `NODE_ENV` is `staging` or `production`;
+- `CUSTOMER_TENANT_DOMAIN` is unset, or the customer tenant does not exist;
+- the pattern does not end in `@example.test`, or holds a character other than a lowercase letter, a digit, `.`, `-`, `+` or `*` before the `@`. `*` matches any run of characters.
+
+**What it removes.** For each customer-tenant user whose email matches, in email order:
+
+- A person who is still a member of any team is kept, and the line names the team count. A closed buyer account has no members, so its people are removed. A colleague still on an open team is left for the walk that removes them.
+- Every other person is removed with `UserRepository::delete_customer_account`, one transaction each: the account-deleted log, the deletion notice for Synvya Server, the sign-in tokens, the grants, the OAuth authorizations, the personal key and the user.
+- `--dry-run` prints the same lines and removes nothing.
+
+It prints one line per person (`removed <email>`, `kept <email>: on <n> teams`, or `would remove <email>`) and then the counts. A person's failure is printed and the next person is tried; the exit code is 1 when any failed.
+
+**The running service.** The command runs in its own process, so it cannot tell the running signer or the HTTP RPC cache. The people it removes are closed accounts, and the signer drops an authorization whose row is gone when it next reloads.
+
+**The walk.** `team-skills/scripts/b2b-walks.sh` runs it at the end of a run with `walk-*-<stamp>@example.test`, so it removes only that run's people.
+
+**Tests.** The pattern check accepts `walk-*@example.test` and refuses another domain, an uppercase letter, `%`, `_` and an empty local part; the pattern becomes a `LIKE` with `_` escaped. An integration test removes a matching closed person with their key and tokens, keeps a matching person who is on a team, leaves a person who does not match, and changes nothing under `--dry-run`.

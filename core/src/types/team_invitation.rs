@@ -64,6 +64,15 @@ pub struct InvitationPreview {
     pub email: String,
 }
 
+/// Synvya. An open invitation to the signed-in person's email: its preview and the token that
+/// accepts it (`GET /api/invitations/mine`).
+#[derive(Debug, Serialize)]
+pub struct MyInvitation {
+    pub token: String,
+    #[serde(flatten)]
+    pub preview: InvitationPreview,
+}
+
 /// Generate a cryptographically random invitation token (32 bytes, hex-encoded = 64 chars)
 pub fn generate_invitation_token() -> String {
     let bytes: [u8; 32] = rand::thread_rng().gen();

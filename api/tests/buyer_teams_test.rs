@@ -3380,3 +3380,227 @@ async fn test_invite_and_accept_refuse_with_their_codes() {
     let joined = accept(&app, &invitee, &token).await;
     refused(&joined, StatusCode::CONFLICT, "already_member");
 }
+
+// ============================================================================
+// The open invitations to the signed-in email (stores-onboarding.md, SO-33)
+// ============================================================================
+
+#[tokio::test]
+#[serial]
+async fn test_my_invitations_lists_the_open_ones_to_a_verified_email_with_their_tokens() {
+    let app = setup().await;
+    let suffix = Uuid::new_v4();
+    let invitee = format!("invitee-{suffix}@example.com");
+
+    // Three owners, one team each, invite the same person before they have an account: one
+    // invitation stays open, one is withdrawn, one expires.
+    let mut invitations = Vec::new();
+    for (n, name) in ["Open Store", "Withdrawn Store", "Expired Store"]
+        .iter()
+        .enumerate()
+    {
+        let (_, session) = owner_person(&app, &format!("owner{n}-{suffix}@example.com")).await;
+        let created = request(
+            &app,
+            Method::POST,
+            OWNER_HOST,
+            "/api/teams",
+            Some(&session),
+            json!({ "name": name }),
+        )
+        .await;
+        assert_eq!(created.status, StatusCode::OK, "{}", created.raw);
+        let team_id = created.body["team"]["id"].as_i64().unwrap();
+        let invited = request(
+            &app,
+            Method::POST,
+            OWNER_HOST,
+            &format!("/api/teams/{team_id}/invite"),
+            Some(&session),
+            json!({ "email": invitee, "role": "Member" }),
+        )
+        .await;
+        assert_eq!(invited.body["status"], "invited", "{}", invited.raw);
+        invitations.push((
+            team_id,
+            invited.body["invitation"]["id"].as_i64().unwrap(),
+            session,
+        ));
+    }
+    let (withdrawn_team, withdrawn_id, withdrawn_session) = &invitations[1];
+    let gone = request(
+        &app,
+        Method::DELETE,
+        OWNER_HOST,
+        &format!("/api/teams/{withdrawn_team}/invitations/{withdrawn_id}"),
+        Some(withdrawn_session),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(gone.status, StatusCode::NO_CONTENT, "{}", gone.raw);
+    sqlx::query(
+        "UPDATE team_invitations SET expires_at = NOW() - INTERVAL '1 second' WHERE id = $1",
+    )
+    .bind(invitations[2].1 as i32)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let (invitee_pubkey, invitee_session) = owner_person(&app, &invitee).await;
+    let mine = || {
+        let session = invitee_session.clone();
+        let app = &app;
+        async move {
+            request(
+                app,
+                Method::GET,
+                OWNER_HOST,
+                "/api/invitations/mine",
+                Some(&session),
+                Value::Null,
+            )
+            .await
+        }
+    };
+
+    // An unverified email gets none.
+    let unverified = mine().await;
+    assert_eq!(unverified.status, StatusCode::OK, "{}", unverified.raw);
+    assert_eq!(unverified.body, json!([]));
+
+    sqlx::query("UPDATE users SET email_verified = true WHERE pubkey = $1")
+        .bind(&invitee_pubkey)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let listed = mine().await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.raw);
+    let items = listed.body.as_array().unwrap();
+    assert_eq!(items.len(), 1, "{}", listed.raw);
+    assert_eq!(items[0]["team_name"], "Open Store");
+    assert_eq!(items[0]["email"], invitee.as_str());
+    assert_eq!(
+        items[0]["invited_by_email"],
+        format!("owner0-{suffix}@example.com")
+    );
+    let token = items[0]["token"].as_str().unwrap().to_string();
+
+    // No session is refused; the customer hostname does not have the route.
+    let anonymous = request(
+        &app,
+        Method::GET,
+        OWNER_HOST,
+        "/api/invitations/mine",
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        anonymous.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        anonymous.raw
+    );
+    let merchant = add_merchant(&app).await;
+    let buyer = sign_in(&app, &merchant).await;
+    let on_customer = customer(
+        &app,
+        Method::GET,
+        "/api/invitations/mine",
+        &buyer.session,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        on_customer.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        on_customer.raw
+    );
+
+    // The token accepts, and the accepted invitation is no longer listed.
+    let accepted = request(
+        &app,
+        Method::POST,
+        OWNER_HOST,
+        "/api/invitations/accept",
+        Some(&invitee_session),
+        json!({ "token": token }),
+    )
+    .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.raw);
+    assert_eq!(accepted.body["team_id"], invitations[0].0);
+    assert_eq!(mine().await.body, json!([]));
+}
+
+// ============================================================================
+// Removing test people from a local customer tenant (customer-accounts.md §17)
+// ============================================================================
+
+#[tokio::test]
+#[serial]
+async fn test_purge_removes_closed_walk_people_and_keeps_team_members() {
+    use keycast_api::test_customers::{like_pattern, purge, Outcome};
+
+    let app = setup().await;
+    let merchant = add_merchant(&app).await;
+    let stamp = Uuid::new_v4().simple().to_string();
+    let closed = sign_in_as(&app, &merchant, &format!("walk-buyer-{stamp}@example.test")).await;
+    let member = sign_in_as(
+        &app,
+        &merchant,
+        &format!("walk-colleague-{stamp}@example.test"),
+    )
+    .await;
+    create_team(&app, &member).await;
+    let other = sign_in_as(&app, &merchant, &format!("buyer-{stamp}@example.test")).await;
+    let like = like_pattern(&format!("walk-*-{stamp}@example.test")).unwrap();
+    let users = |pubkey: String| {
+        let pool = app.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users WHERE pubkey = $1")
+                .bind(pubkey)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+
+    // A dry run says what it would do and changes nothing.
+    let planned = purge(&app.pool, app.customer_tenant, &like, true)
+        .await
+        .unwrap();
+    let outcomes: Vec<_> = planned
+        .iter()
+        .map(|l| (l.email.clone(), l.outcome.clone()))
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![
+            (closed.email.clone(), Outcome::WouldRemove),
+            (member.email.clone(), Outcome::Kept { teams: 1 }),
+        ]
+    );
+    assert_eq!(users(closed.pubkey.clone()).await, 1);
+
+    let done = purge(&app.pool, app.customer_tenant, &like, false)
+        .await
+        .unwrap();
+    assert_eq!(done[0].outcome, Outcome::Removed);
+    assert_eq!(done[1].outcome, Outcome::Kept { teams: 1 });
+    assert_eq!(users(closed.pubkey.clone()).await, 0);
+    let keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM personal_keys WHERE user_pubkey = $1")
+        .bind(&closed.pubkey)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(keys, 0);
+    let links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM magic_link_tokens WHERE email = $1")
+        .bind(&closed.email)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(links, 0);
+    assert_eq!(users(member.pubkey.clone()).await, 1);
+    assert_eq!(users(other.pubkey.clone()).await, 1);
+}

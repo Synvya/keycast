@@ -680,7 +680,7 @@ fn is_full_admin_by_pubkey(pubkey_hex: &str) -> bool {
 
 use keycast_core::repositories::TeamInvitationRepository;
 use keycast_core::types::team_invitation::{
-    generate_invitation_token, InvitationListItem, InvitationPreview,
+    generate_invitation_token, InvitationListItem, InvitationPreview, MyInvitation, TeamInvitation,
 };
 
 #[derive(Debug, Deserialize)]
@@ -1023,6 +1023,15 @@ pub async fn preview_invitation(
         return Err(ApiError::not_found("Invitation not found or expired"));
     }
 
+    Ok(Json(preview_of(&pool, tenant_id, &invitation).await?))
+}
+
+/// The preview of one invitation: the team, its key, the role and who invited.
+async fn preview_of(
+    pool: &PgPool,
+    tenant_id: i64,
+    invitation: &TeamInvitation,
+) -> ApiResult<InvitationPreview> {
     // Resolve team name
     let team_repo = TeamRepository::new(pool.clone());
     let team = team_repo.find(tenant_id, invitation.team_id).await?;
@@ -1037,7 +1046,7 @@ pub async fn preview_invitation(
     )
     .bind(tenant_id)
     .bind(invitation.team_id)
-    .fetch_optional(&pool)
+    .fetch_optional(pool)
     .await
     .map_err(|e| ApiError::internal(format!("Failed to load team key: {}", e)))?;
 
@@ -1049,7 +1058,7 @@ pub async fn preview_invitation(
         .await
         .ok();
     let inviter_name = match (
-        resolve_set_name(&pool, &invitation.invited_by, tenant_id).await,
+        resolve_set_name(pool, &invitation.invited_by, tenant_id).await,
         invited_by_email.as_ref(),
     ) {
         (Some(name), _) => name,
@@ -1057,15 +1066,54 @@ pub async fn preview_invitation(
         (None, _) => pubkey_prefix(&invitation.invited_by),
     };
 
-    Ok(Json(InvitationPreview {
+    Ok(InvitationPreview {
         team_name: team.name,
         team_key_pubkey,
-        role: invitation.role,
+        role: invitation.role.clone(),
         invited_by_display_name: inviter_name,
         invited_by_email,
         expires_at: invitation.expires_at,
-        email: invitation.email,
-    }))
+        email: invitation.email.clone(),
+    })
+}
+
+/// GET /api/invitations/mine
+/// Synvya. The open invitations to the session's email, oldest first, each with its token for
+/// `POST /api/invitations/accept`. An unverified email gets none: the token is what the
+/// invitation email gives that address. Design: stores-onboarding.md in the Synvya docs repo.
+pub async fn list_my_invitations(
+    tenant: crate::api::tenant::TenantExtractor,
+    State(pool): State<PgPool>,
+    UcanAuth {
+        pubkey: user_pubkey_hex,
+        ..
+    }: UcanAuth,
+) -> ApiResult<Json<Vec<MyInvitation>>> {
+    let tenant_id = tenant.0.id;
+    let found: Option<(Option<String>, bool)> = sqlx::query_as(
+        "SELECT email, email_verified FROM users WHERE pubkey = $1 AND tenant_id = $2",
+    )
+    .bind(&user_pubkey_hex)
+    .bind(tenant_id)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|e| ApiError::internal(format!("Failed to load the user: {}", e)))?;
+    let email = match found {
+        Some((Some(email), true)) if !email.trim().is_empty() => email,
+        _ => return Ok(Json(Vec::new())),
+    };
+
+    let invitations = TeamInvitationRepository::new(pool.clone())
+        .list_open_for_email(tenant_id, &email)
+        .await?;
+    let mut items = Vec::with_capacity(invitations.len());
+    for invitation in &invitations {
+        items.push(MyInvitation {
+            token: invitation.token.clone(),
+            preview: preview_of(&pool, tenant_id, invitation).await?,
+        });
+    }
+    Ok(Json(items))
 }
 
 /// POST /api/invitations/accept

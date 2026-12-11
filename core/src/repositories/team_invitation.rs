@@ -95,6 +95,29 @@ impl TeamInvitationRepository {
         .map_err(Into::into)
     }
 
+    /// Synvya. The open invitations to one email on one tenant, oldest first: not accepted, not
+    /// withdrawn, not expired. The email compares without case, as accept does.
+    pub async fn list_open_for_email(
+        &self,
+        tenant_id: i64,
+        email: &str,
+    ) -> Result<Vec<TeamInvitation>, RepositoryError> {
+        sqlx::query_as::<_, TeamInvitation>(
+            "SELECT * FROM team_invitations
+             WHERE tenant_id = $1
+               AND LOWER(email) = LOWER($2)
+               AND accepted_at IS NULL
+               AND revoked_at IS NULL
+               AND expires_at > NOW()
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(tenant_id)
+        .bind(email)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
     /// Check if there is already a pending invitation for this email on this team.
     pub async fn find_pending_by_email(
         &self,

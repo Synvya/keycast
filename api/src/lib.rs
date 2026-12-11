@@ -11,6 +11,7 @@ pub mod rate_limit;
 pub mod redis;
 pub mod state;
 pub mod team_inbox;
+pub mod test_customers;
 pub mod ucan_auth;
 
 pub use redis::PrefixedRedis;

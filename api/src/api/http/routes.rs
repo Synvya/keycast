@@ -419,6 +419,7 @@ pub fn api_routes(
 
     let invitation_accept_route = Router::new()
         .route("/invitations/accept", post(teams::accept_invitation))
+        .route("/invitations/mine", get(teams::list_my_invitations))
         .with_state(pool);
 
     // Combine routes
