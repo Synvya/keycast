@@ -131,13 +131,18 @@ fn inject_runtime_env(html: &str) -> String {
 /// The request headers a cross-origin caller may send. Safari adds
 /// `Cache-Control: no-cache` and `Pragma: no-cache` to a fetch after a reload
 /// or while Web Inspector disables caches; without them in the list its
-/// preflight fails and the request is never sent.
-fn cors_allowed_headers() -> [axum::http::HeaderName; 4] {
+/// preflight fails and the request is never sent. `X-Synvya-Confirmation`
+/// carries a confirmed change on its retry (`api/src/api/http/confirmations.rs`);
+/// without it the browser refuses every confirmed team change.
+fn cors_allowed_headers() -> [axum::http::HeaderName; 5] {
     [
         axum::http::header::CONTENT_TYPE,
         axum::http::header::AUTHORIZATION,
         axum::http::header::CACHE_CONTROL,
         axum::http::header::PRAGMA,
+        axum::http::HeaderName::from_static(
+            keycast_api::api::http::confirmations::CONFIRMATION_HEADER,
+        ),
     ]
 }
 
@@ -1115,7 +1120,13 @@ mod tests {
             .iter()
             .map(|h| h.to_string())
             .collect();
-        for want in ["content-type", "authorization", "cache-control", "pragma"] {
+        for want in [
+            "content-type",
+            "authorization",
+            "cache-control",
+            "pragma",
+            "x-synvya-confirmation",
+        ] {
             assert!(names.iter().any(|n| n == want), "missing {want}");
         }
     }

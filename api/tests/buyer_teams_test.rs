@@ -1347,7 +1347,7 @@ async fn test_a_team_change_answers_428_until_confirmed_and_changes_nothing_befo
     assert!(first.body["expires_at"].as_str().is_some());
     assert_eq!(invitations_of(&app, &team).await, 0);
 
-    // Sent again before the link is used: still 428, with a new confirmation.
+    // Sent again before the link is used: still 428, with the same open confirmation.
     let early = with_confirmation(&app, path, &owner.session, &id, body.clone()).await;
     assert_eq!(
         early.status,
@@ -1355,7 +1355,7 @@ async fn test_a_team_change_answers_428_until_confirmed_and_changes_nothing_befo
         "{}",
         early.raw
     );
-    assert_ne!(early.body["confirmation_id"], id.as_str());
+    assert_eq!(early.body["confirmation_id"], id.as_str());
 
     let token = link_token(&app, &id).await;
     let confirmed = confirm(&app, &token, &owner.session).await;
@@ -1414,6 +1414,69 @@ async fn test_a_team_change_answers_428_until_confirmed_and_changes_nothing_befo
         "{}",
         again.raw
     );
+}
+
+async fn confirmations_of(app: &TestApp, member_pubkey: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM fresh_confirmations WHERE member_pubkey = $1")
+        .bind(member_pubkey)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_change_sent_again_reuses_the_open_confirmation_and_runs_once_confirmed() {
+    let app = setup().await;
+    let merchant = add_merchant(&app).await;
+    let owner = sign_in(&app, &merchant).await;
+    let team = create_team(&app, &owner).await;
+    let path = "/api/customer/teams/invite";
+    let body = invite_body(&team, &merchant);
+
+    let first = customer(&app, Method::POST, path, &owner.session, body.clone()).await;
+    assert_eq!(
+        first.status,
+        StatusCode::PRECONDITION_REQUIRED,
+        "{}",
+        first.raw
+    );
+    let id = first.body["confirmation_id"].as_str().unwrap().to_string();
+
+    // A page that sends the held change again, with no header or with an unknown id, gets the
+    // same confirmation back and no new row (so no new email).
+    let again = customer(&app, Method::POST, path, &owner.session, body.clone()).await;
+    assert_eq!(
+        again.status,
+        StatusCode::PRECONDITION_REQUIRED,
+        "{}",
+        again.raw
+    );
+    assert_eq!(again.body["confirmation_id"], id.as_str());
+    let unknown = with_confirmation(&app, path, &owner.session, "no-such-id", body.clone()).await;
+    assert_eq!(unknown.body["confirmation_id"], id.as_str());
+    assert_eq!(confirmations_of(&app, &owner.pubkey).await, 1);
+
+    let token = link_token(&app, &id).await;
+    assert_eq!(
+        confirm(&app, &token, &owner.session).await.status,
+        StatusCode::OK
+    );
+
+    // The confirmed change runs even when the header names an older id the page kept.
+    let done = with_confirmation(&app, path, &owner.session, "stale-id", body.clone()).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.raw);
+    assert_eq!(invitations_of(&app, &team).await, 1);
+
+    // The one row is spent, so it cannot run the change a second time.
+    let spent: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT spent_at FROM fresh_confirmations WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert!(spent.is_some());
+    assert_eq!(confirmations_of(&app, &owner.pubkey).await, 1);
 }
 
 #[tokio::test]
@@ -1655,21 +1718,8 @@ async fn test_an_expired_link_renews_and_the_new_link_spends_on_the_retried_chan
         made.confirmation_id.as_str()
     );
     assert_eq!(confirmed.body["action"], "team_invite");
-    let stale = with_confirmation(&app, path, &owner.session, &old_id, body.clone()).await;
-    assert_eq!(
-        stale.status,
-        StatusCode::PRECONDITION_REQUIRED,
-        "{}",
-        stale.raw
-    );
-    let done = with_confirmation(
-        &app,
-        path,
-        &owner.session,
-        &made.confirmation_id,
-        body.clone(),
-    )
-    .await;
+    // The page may still hold the expired id: the confirmed row for the same change runs it.
+    let done = with_confirmation(&app, path, &owner.session, &old_id, body.clone()).await;
     assert_eq!(done.status, StatusCode::OK, "{}", done.raw);
     assert_eq!(invitations_of(&app, &team).await, 1);
 }

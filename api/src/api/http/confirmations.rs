@@ -100,57 +100,93 @@ fn link_origin(headers: &HeaderMap) -> Option<String> {
     })
 }
 
-/// `None` when the request carries a confirmation for exactly this change, which is now spent.
-/// Otherwise a new confirmation is made, its link is emailed, and the 428 to send back is
-/// returned.
+/// `None` when an open confirmation of this member for exactly this change is confirmed; it is
+/// now spent. An open one that is not confirmed yet is answered again, with no new email, so a
+/// page that sends the held change again keeps the id whose link the member has. Only with no
+/// open confirmation is a new one made and its link emailed. Store API contract §14.3.
 pub async fn require_confirmation(
     pool: &PgPool,
     headers: &HeaderMap,
     change: &ConfirmedChange<'_>,
 ) -> ApiResult<Option<Response>> {
     let digest = request_digest(change.method, change.path, change.body);
-
-    if let Some(id) = headers
+    let named = headers
         .get(CONFIRMATION_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|id| !id.is_empty() && id.len() <= MAX_ID_LENGTH)
-    {
-        // Spend it only if it is confirmed, unspent, unexpired, this member's and this request's.
-        let spent: Option<String> = sqlx::query_scalar(
-            "UPDATE fresh_confirmations SET spent_at = NOW()
-             WHERE id = $1 AND tenant_id = $2 AND member_pubkey = $3 AND digest = $4
-               AND confirmed_at IS NOT NULL AND spent_at IS NULL AND expires_at > NOW()
-             RETURNING id",
-        )
-        .bind(id)
-        .bind(change.tenant_id)
-        .bind(change.member_pubkey)
-        .bind(&digest)
-        .fetch_optional(pool)
-        .await?;
-        if spent.is_some() {
-            return Ok(None);
-        }
+        .unwrap_or("");
+
+    // Spend a confirmed, unspent, unexpired row of this member for this request: the one the
+    // header names when it is one of them, otherwise the first confirmed.
+    let spent: Option<String> = sqlx::query_scalar(
+        "UPDATE fresh_confirmations SET spent_at = NOW()
+         WHERE id = (
+             SELECT id FROM fresh_confirmations
+              WHERE tenant_id = $1 AND member_pubkey = $2 AND action = $3 AND digest = $4
+                AND confirmed_at IS NOT NULL AND spent_at IS NULL AND expires_at > NOW()
+              ORDER BY (id = $5) DESC, confirmed_at
+              LIMIT 1
+              FOR UPDATE SKIP LOCKED
+         ) AND spent_at IS NULL
+         RETURNING id",
+    )
+    .bind(change.tenant_id)
+    .bind(change.member_pubkey)
+    .bind(change.action)
+    .bind(&digest)
+    .bind(named)
+    .fetch_optional(pool)
+    .await?;
+    if spent.is_some() {
+        return Ok(None);
     }
 
-    let (id, token, expires_at) = insert_confirmation(
-        pool,
-        change.tenant_id,
-        change.member_pubkey,
-        change.action,
-        &digest,
+    let open: Option<(String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, expires_at FROM fresh_confirmations
+          WHERE tenant_id = $1 AND member_pubkey = $2 AND action = $3 AND digest = $4
+            AND confirmed_at IS NULL AND spent_at IS NULL AND expires_at > NOW()
+          ORDER BY created_at
+          LIMIT 1",
     )
+    .bind(change.tenant_id)
+    .bind(change.member_pubkey)
+    .bind(change.action)
+    .bind(&digest)
+    .fetch_optional(pool)
     .await?;
 
-    send_link(pool, headers, change, &token).await;
-    tracing::info!(
-        event = "fresh_confirmation_required",
-        tenant_id = change.tenant_id,
-        action = change.action,
-        confirmation_id = %id,
-        "Fresh confirmation required"
-    );
+    let (id, expires_at) = match open {
+        Some((id, expires_at)) => {
+            tracing::info!(
+                event = "fresh_confirmation_reused",
+                tenant_id = change.tenant_id,
+                action = change.action,
+                confirmation_id = %id,
+                "Fresh confirmation still open; no new email"
+            );
+            (id, expires_at)
+        }
+        None => {
+            let (id, token, expires_at) = insert_confirmation(
+                pool,
+                change.tenant_id,
+                change.member_pubkey,
+                change.action,
+                &digest,
+            )
+            .await?;
+            send_link(pool, headers, change, &token).await;
+            tracing::info!(
+                event = "fresh_confirmation_required",
+                tenant_id = change.tenant_id,
+                action = change.action,
+                confirmation_id = %id,
+                "Fresh confirmation required"
+            );
+            (id, expires_at)
+        }
+    };
 
     Ok(Some(
         (
