@@ -1813,6 +1813,121 @@ async fn test_renewal_is_404_for_another_member_and_409_before_expiry_or_after_u
     );
 }
 
+// A preview of a confirmation link, before sign-in (store API contract §14.6)
+
+async fn preview_link(app: &TestApp, host: &str, token: &str) -> Answer {
+    request(
+        app,
+        Method::GET,
+        host,
+        &format!("/api/customer/confirmations/{token}/preview"),
+        None,
+        Value::Null,
+    )
+    .await
+}
+
+type ConfirmationRow = (
+    chrono::DateTime<Utc>,
+    Option<chrono::DateTime<Utc>>,
+    Option<chrono::DateTime<Utc>>,
+    String,
+);
+
+async fn confirmation_row(app: &TestApp, id: &str) -> ConfirmationRow {
+    sqlx::query_as(
+        "SELECT expires_at, confirmed_at, spent_at, token_hash FROM fresh_confirmations
+         WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap()
+}
+
+fn masked(email: &str) -> String {
+    let (local, domain) = email.split_once('@').unwrap();
+    format!("{}***@{domain}", &local[..1])
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_link_previews_open_used_or_expired_with_the_email_masked() {
+    let app = setup().await;
+    let merchant = add_merchant(&app).await;
+    let owner = sign_in(&app, &merchant).await;
+    let team = create_team(&app, &owner).await;
+    let (id, token) = asked(&app, &team, &owner, &invite_body(&team, &merchant)).await;
+
+    // An open link, read with no session: four fields, the email masked.
+    let open = preview_link(&app, CUSTOMER_HOST, &token).await;
+    assert_eq!(open.status, StatusCode::OK, "{}", open.raw);
+    assert_eq!(open.body["action"], "team_invite");
+    assert_eq!(open.body["state"], "open");
+    assert_eq!(open.body["member_email"], masked(&owner.email).as_str());
+    assert!(
+        !open.raw.contains(&owner.email),
+        "names no full email: {}",
+        open.raw
+    );
+    let expires_at =
+        chrono::DateTime::parse_from_rfc3339(open.body["expires_at"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        expires_at.with_timezone(&Utc).timestamp_millis(),
+        confirmation_row(&app, &id).await.0.timestamp_millis()
+    );
+    assert_eq!(open.body.as_object().unwrap().len(), 4, "{}", open.raw);
+
+    // A preview changes nothing: the row is the same, no row is added, and the link confirms.
+    let before = confirmation_row(&app, &id).await;
+    let count = confirmations_of(&app, &owner.pubkey).await;
+    for _ in 0..3 {
+        let again = preview_link(&app, CUSTOMER_HOST, &token).await;
+        assert_eq!(again.status, StatusCode::OK, "{}", again.raw);
+    }
+    assert_eq!(confirmation_row(&app, &id).await, before);
+    assert_eq!(confirmations_of(&app, &owner.pubkey).await, count);
+    assert_eq!(invitations_of(&app, &team).await, 0);
+    let confirmed = confirm(&app, &token, &owner.session).await;
+    assert_eq!(confirmed.status, StatusCode::OK, "{}", confirmed.raw);
+
+    // A used link is used, before and after it expires.
+    let used = preview_link(&app, CUSTOMER_HOST, &token).await;
+    assert_eq!(used.status, StatusCode::OK, "{}", used.raw);
+    assert_eq!(used.body["state"], "used");
+    expire(&app, &id).await;
+    let used_late = preview_link(&app, CUSTOMER_HOST, &token).await;
+    assert_eq!(used_late.body["state"], "used", "{}", used_late.raw);
+    let spent_before = confirmation_row(&app, &id).await;
+    let _ = preview_link(&app, CUSTOMER_HOST, &token).await;
+    assert_eq!(confirmation_row(&app, &id).await, spent_before);
+
+    // An expired link that was never used.
+    let (late_id, late_token) = asked(&app, &team, &owner, &invite_body(&team, &merchant)).await;
+    expire(&app, &late_id).await;
+    let late_before = confirmation_row(&app, &late_id).await;
+    let late = preview_link(&app, CUSTOMER_HOST, &late_token).await;
+    assert_eq!(late.status, StatusCode::OK, "{}", late.raw);
+    assert_eq!(late.body["state"], "expired");
+    assert_eq!(confirmation_row(&app, &late_id).await, late_before);
+    assert_eq!(
+        confirmations_of(&app, &owner.pubkey).await,
+        count + 1,
+        "a preview of an expired link renews nothing"
+    );
+
+    // An unknown token, and a long one, are 404 `not_found`.
+    for unknown in ["no-such-token".to_string(), "a".repeat(200)] {
+        let gone = preview_link(&app, CUSTOMER_HOST, &unknown).await;
+        assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.raw);
+        assert_eq!(gone.body["code"], "not_found", "{}", gone.raw);
+    }
+
+    // The route lives on the customer hostname only.
+    let elsewhere = preview_link(&app, OWNER_HOST, &late_token).await;
+    assert_eq!(elsewhere.status, StatusCode::NOT_FOUND, "{}", elsewhere.raw);
+}
+
 /// The team change log, read through the admin API from after `after`.
 async fn team_events_after(app: &TestApp, after: i64) -> Vec<Value> {
     let answer = admin(

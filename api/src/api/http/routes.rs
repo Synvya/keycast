@@ -129,6 +129,11 @@ pub fn api_routes(
             "/customer/confirmations/:token/renew",
             post(confirmations::renew),
         )
+        // Synvya: what a confirmation link is, before sign-in, with no session (§14.6).
+        .route(
+            "/customer/confirmations/:token/preview",
+            get(confirmations::preview),
+        )
         .route(
             "/customer/teams/grant",
             post(buyer_teams::grant_on_team_key),
