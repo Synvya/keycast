@@ -415,7 +415,7 @@ A buyer team's key publishes a `kind:10050` (NIP-17 inbox relays), so a store's 
 
 Synvya. Each local run of `make b2b-walks` signs in new people (`walk-buyer-<stamp>@example.test`, `walk-invited-<stamp>@example.test`, `walk-colleague-<stamp>@example.test`) and closes their buyer accounts. Their users, keys and sign-in tokens stay in the customer tenant. This command removes them inside Keycast's own code, never with `psql` (issue #109).
 
-**The command.** `keycast --purge-test-customers <pattern> [--dry-run]`, run where the binary and `DATABASE_URL` are, such as `docker exec keycast-unified keycast --purge-test-customers 'walk-*@example.test'`. It runs and exits; it does not start the service.
+**The command.** `keycast --purge-test-customers <pattern> [--dry-run]`, run where the binary and `DATABASE_URL` are, such as `docker exec keycast-unified ./keycast --purge-test-customers 'walk-*@example.test'` (the binary is `/app/keycast`, not on the container's `PATH`). It runs and exits; it does not start the service.
 
 **What it refuses.** It exits with an error and changes nothing when:
 
@@ -439,7 +439,7 @@ It prints one line per person (`removed <email>`, `kept <email>: on <n> teams`, 
 
 - A second flag, `keycast --purge-test-staff <pattern> [--dry-run]`, acts on the owner tenant, the tenant of `ALLOWED_TENANT_DOMAINS` that is not `CUSTOMER_TENANT_DOMAIN`. It has the same refusals and the same pattern rule.
 - For each matching person, in email order: a person who is the last `admin` of a team is kept, and the line names the team, because the team would be left with no admin. Every other person is removed from each team first, with the owner team route's own removal (their grants on the team keys are revoked and `owner_team_events` logs `removed` with `by_support`, actor the server key of `SERVER_NSEC`). Then `UserRepository::delete_account` removes the person, in one transaction each. The command does not tell a running signer: a revoked grant leaves it when it next reloads the authorizations.
-- `ALLOWED_TENANT_DOMAINS` must name exactly one owner tenant; any other count is refused.
+- `ALLOWED_TENANT_DOMAINS` must name exactly one owner tenant; any other count is refused. The local access hosts `localhost`, `127.0.0.1` and `host.docker.internal` do not count: a local stack allows them so that containers reach Keycast, and nobody signs in there.
 - The lines are `removed <email>: from <n> teams`, `kept <email>: last admin of <team>`, or `would remove <email>`, then the counts.
 - The end of a store walks round runs it with `walk-*@example.test`. A seeded walk person on a team is not named `walk-*` and is kept by the pattern, not by the rule.
 - Tests: a matching manager on a store's team is removed from the team and then deleted, with a `removed` event; a matching last admin is kept; a person who does not match is untouched; `--dry-run` changes nothing; the customer tenant is never read.

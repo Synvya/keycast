@@ -49,13 +49,17 @@ impl std::fmt::Display for Line {
     }
 }
 
+/// Hostnames a local stack allows so that containers and tools reach Keycast directly. They are
+/// not where people sign in, so they never name the owner tenant.
+const LOCAL_ACCESS_HOSTS: &[&str] = &["localhost", "127.0.0.1", "host.docker.internal"];
+
 /// The owner tenant's hostname: the one entry of `ALLOWED_TENANT_DOMAINS` that is not the
-/// customer tenant's. Refused unless there is exactly one.
+/// customer tenant's or a local access host. Refused unless there is exactly one.
 pub fn owner_tenant_domain(allowed: &str, customer: Option<&str>) -> Result<String, String> {
     let owners: Vec<&str> = allowed
         .split(',')
         .map(str::trim)
-        .filter(|d| !d.is_empty() && Some(*d) != customer)
+        .filter(|d| !d.is_empty() && Some(*d) != customer && !LOCAL_ACCESS_HOSTS.contains(d))
         .collect();
     match owners.as_slice() {
         [one] => Ok(one.to_string()),
@@ -162,6 +166,18 @@ mod tests {
         assert!(owner_tenant_domain("b2b.example.com", Some("b2b.example.com")).is_err());
         assert!(owner_tenant_domain("a.example.com,b.example.com", Some("c.example.com")).is_err());
         assert!(owner_tenant_domain("", None).is_err());
+    }
+
+    #[test]
+    fn local_access_hosts_do_not_count_as_owner_tenants() {
+        assert_eq!(
+            owner_tenant_domain(
+                "keycast.local.synvya.com,b2b-auth.local.synvya.com,host.docker.internal,localhost",
+                Some("b2b-auth.local.synvya.com")
+            ),
+            Ok("keycast.local.synvya.com".to_string())
+        );
+        assert!(owner_tenant_domain("localhost,host.docker.internal", None).is_err());
     }
 
     #[test]
