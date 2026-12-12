@@ -134,6 +134,71 @@ fn run_purge_test_customers() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `keycast --purge-test-staff <pattern> [--dry-run]`: remove the owner-tenant people whose
+/// email matches, as `api/src/test_staff.rs` says, print a line for each, and exit. The removals
+/// are logged with the server key (`SERVER_NSEC`) as the actor.
+fn run_purge_test_staff() -> Result<(), Box<dyn std::error::Error>> {
+    use keycast_api::test_staff;
+
+    let args: Vec<String> = env::args().collect();
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let pattern = args
+        .iter()
+        .skip_while(|a| *a != "--purge-test-staff")
+        .nth(1)
+        .filter(|a| !a.starts_with("--"))
+        .ok_or("usage: keycast --purge-test-staff <pattern> [--dry-run]")?;
+    if let Some(refusal) = test_staff::refusal_for_env(&env::var("NODE_ENV").unwrap_or_default()) {
+        return Err(refusal.into());
+    }
+    let like = test_staff::like_pattern(pattern)?;
+    let customer = keycast_api::api::tenant::customer_tenant_domain();
+    let domain = test_staff::owner_tenant_domain(
+        &env::var("ALLOWED_TENANT_DOMAINS").unwrap_or_default(),
+        customer.as_deref(),
+    )?;
+    let actor = env::var("SERVER_NSEC")
+        .ok()
+        .and_then(|nsec| Keys::parse(&nsec).ok())
+        .map(|keys| keys.public_key().to_hex());
+    let database_url = env::var("DATABASE_URL").map_err(|_| "DATABASE_URL must be set")?;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let failed = rt.block_on(async {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url)
+            .await?;
+        let tenant = keycast_api::api::tenant::get_tenant_by_domain(&pool, &domain)
+            .await
+            .map_err(|_| format!("refused: no owner tenant for {domain}"))?;
+        let lines =
+            test_staff::purge(&pool, tenant.id, &like, actor.as_deref(), dry_run).await?;
+        for line in &lines {
+            println!("{line}");
+        }
+        let count = |f: fn(&test_staff::Outcome) -> bool| {
+            lines.iter().filter(|l| f(&l.outcome)).count()
+        };
+        let removed = count(|o| matches!(o, test_staff::Outcome::Removed { .. }));
+        let would = count(|o| matches!(o, test_staff::Outcome::WouldRemove));
+        let kept = count(|o| matches!(o, test_staff::Outcome::Kept { .. }));
+        let failed = count(|o| matches!(o, test_staff::Outcome::Failed(_)));
+        println!(
+            "{pattern}: {} matched, {removed} removed, {would} would be removed, {kept} kept, {failed} failed",
+            lines.len()
+        );
+        pool.close().await;
+        Ok::<_, Box<dyn std::error::Error>>(failed)
+    })?;
+    if failed > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 /// Inject runtime environment variables into HTML via window.__ENV__
 /// Injects a <script> tag before </head> with runtime config
 fn inject_runtime_env(html: &str) -> String {
@@ -439,6 +504,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Synvya: remove walk people from a local customer tenant, then exit
     if std::env::args().any(|arg| arg == "--purge-test-customers") {
         return run_purge_test_customers();
+    }
+
+    // Synvya: remove walk staff from a local owner tenant, then exit
+    if std::env::args().any(|arg| arg == "--purge-test-staff") {
+        return run_purge_test_staff();
     }
 
     // Check for --migrate flag (run migrations and exit)

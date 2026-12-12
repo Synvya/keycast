@@ -1200,7 +1200,11 @@ async fn resolve_display_name(pool: &PgPool, pubkey: &str, tenant_id: i64) -> St
 }
 
 /// The display name or username the person set, if any.
-async fn resolve_set_name(pool: &PgPool, pubkey: &str, tenant_id: i64) -> Option<String> {
+pub(crate) async fn resolve_set_name(
+    pool: &PgPool,
+    pubkey: &str,
+    tenant_id: i64,
+) -> Option<String> {
     let result: Option<(Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT display_name, username FROM users WHERE pubkey = $1 AND tenant_id = $2",
     )
@@ -1217,7 +1221,7 @@ async fn resolve_set_name(pool: &PgPool, pubkey: &str, tenant_id: i64) -> Option
     }
 }
 
-fn pubkey_prefix(pubkey: &str) -> String {
+pub(crate) fn pubkey_prefix(pubkey: &str) -> String {
     format!("{}…", &pubkey[..8.min(pubkey.len())])
 }
 

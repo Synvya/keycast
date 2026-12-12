@@ -3604,3 +3604,209 @@ async fn test_purge_removes_closed_walk_people_and_keeps_team_members() {
     assert_eq!(users(member.pubkey.clone()).await, 1);
     assert_eq!(users(other.pubkey.clone()).await, 1);
 }
+
+#[tokio::test]
+#[serial]
+async fn test_staff_purge_removes_walk_staff_from_teams_and_keeps_a_last_admin() {
+    use keycast_api::test_staff::{like_pattern, purge, Outcome};
+
+    let app = setup().await;
+    let stamp = Uuid::new_v4().simple().to_string();
+    let (owner, owner_session) =
+        owner_person(&app, &format!("walk-owner-{stamp}@example.test")).await;
+    let manager_email = format!("walk-manager-{stamp}@example.test");
+    let (manager, _) = owner_person(&app, &manager_email).await;
+    let (other, _) = owner_person(&app, &format!("staff-{stamp}@example.test")).await;
+    let merchant = add_merchant(&app).await;
+    let buyer = sign_in_as(&app, &merchant, &format!("walk-buyer-{stamp}@example.test")).await;
+
+    let created = request(
+        &app,
+        Method::POST,
+        OWNER_HOST,
+        "/api/teams",
+        Some(&owner_session),
+        json!({ "name": format!("Store {stamp}") }),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.raw);
+    let team_id = created.body["team"]["id"].as_i64().unwrap() as i32;
+    for member in [&manager, &other] {
+        let added = request(
+            &app,
+            Method::POST,
+            OWNER_HOST,
+            &format!("/api/teams/{team_id}/users"),
+            Some(&owner_session),
+            json!({ "user_pubkey": member, "role": "Member" }),
+        )
+        .await;
+        assert_eq!(added.status, StatusCode::OK, "{}", added.raw);
+    }
+    let users = |pubkey: String| {
+        let pool = app.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users WHERE pubkey = $1")
+                .bind(pubkey)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let members = || {
+        let pool = app.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM team_users WHERE team_id = $1")
+                .bind(team_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let like = like_pattern(&format!("walk-*-{stamp}@example.test")).unwrap();
+    let actor = Keys::generate().public_key().to_hex();
+
+    // A dry run says what it would do and changes nothing.
+    let planned = purge(&app.pool, app.owner_tenant, &like, Some(&actor), true)
+        .await
+        .unwrap();
+    let outcomes: Vec<_> = planned
+        .iter()
+        .map(|l| (l.email.clone(), l.outcome.clone()))
+        .collect();
+    let kept = Outcome::Kept {
+        team: format!("Store {stamp}"),
+    };
+    assert_eq!(
+        outcomes,
+        vec![
+            (manager_email.clone(), Outcome::WouldRemove),
+            (format!("walk-owner-{stamp}@example.test"), kept.clone()),
+        ]
+    );
+    assert_eq!(members().await, 3);
+    assert_eq!(users(manager.clone()).await, 1);
+
+    let done = purge(&app.pool, app.owner_tenant, &like, Some(&actor), false)
+        .await
+        .unwrap();
+    assert_eq!(done[0].outcome, Outcome::Removed { teams: 1 });
+    assert_eq!(done[1].outcome, kept);
+    assert_eq!(users(manager.clone()).await, 0);
+    assert_eq!(members().await, 2);
+    let logged: Vec<(String, Option<String>, Option<String>, bool)> = sqlx::query_as(
+        "SELECT action, role, actor_pubkey, by_support FROM owner_team_events
+          WHERE team_id = $1 AND member_pubkey = $2 ORDER BY id",
+    )
+    .bind(team_id)
+    .bind(&manager)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        logged.last().unwrap(),
+        &(
+            "removed".to_string(),
+            Some("member".to_string()),
+            Some(actor.clone()),
+            true
+        )
+    );
+
+    // The owner, the person who does not match and the customer tenant's buyer are untouched.
+    assert_eq!(users(owner).await, 1);
+    assert_eq!(users(other).await, 1);
+    assert_eq!(users(buyer.pubkey.clone()).await, 1);
+}
+
+async fn preview(app: &TestApp, host: &str, token: &str) -> Answer {
+    request(
+        app,
+        Method::GET,
+        host,
+        &format!(
+            "/api/customer/teams/invitations/preview?token={}",
+            urlencode(token)
+        ),
+        None,
+        Value::Null,
+    )
+    .await
+}
+
+#[tokio::test]
+#[serial]
+async fn test_an_invitation_previews_from_its_link_and_says_nothing_once_it_is_gone() {
+    let app = setup().await;
+    let merchant = add_merchant(&app).await;
+    let owner = sign_in(&app, &merchant).await;
+    let team = create_team(&app, &owner).await;
+
+    let (pending_email, accepted_email, withdrawn_email, expired_email, other_email) = (
+        new_email(),
+        new_email(),
+        new_email(),
+        new_email(),
+        new_email(),
+    );
+    let (_, pending_token) = invite_email(&app, &team, &owner, &merchant, &pending_email).await;
+    let (_, accepted_token) = invite_email(&app, &team, &owner, &merchant, &accepted_email).await;
+    let (withdrawn_id, withdrawn_token) =
+        invite_email(&app, &team, &owner, &merchant, &withdrawn_email).await;
+    let (expired_id, expired_token) =
+        invite_email(&app, &team, &owner, &merchant, &expired_email).await;
+    let (other_id, other_token) = invite_email(&app, &team, &owner, &merchant, &other_email).await;
+
+    // A pending invitation: the team, the role, who invited and the end, with no session and no email.
+    let shown = preview(&app, CUSTOMER_HOST, &pending_token).await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.raw);
+    assert!(shown.body["name"].is_string(), "{}", shown.raw);
+    assert_eq!(shown.body["role"], "orderer");
+    assert_eq!(shown.body["inviter_name"], owner.email.as_str());
+    assert!(shown.body["expires_at"].is_string(), "{}", shown.raw);
+    assert!(
+        !shown.raw.contains(&pending_email),
+        "names no invitee email: {}",
+        shown.raw
+    );
+    assert_eq!(shown.body.as_object().unwrap().len(), 4, "{}", shown.raw);
+
+    let invitee = sign_in_as(&app, &merchant, &accepted_email).await;
+    assert_eq!(
+        accept(&app, &invitee, &accepted_token).await.status,
+        StatusCode::OK
+    );
+    let withdrawn = withdraw(&app, CUSTOMER_HOST, &team, &owner, withdrawn_id).await;
+    assert_eq!(withdrawn.status, StatusCode::OK, "{}", withdrawn.raw);
+    sqlx::query(
+        "UPDATE team_invitations SET expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
+    )
+    .bind(expired_id as i32)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    // Another tenant's invitation answers as an unknown one.
+    sqlx::query("UPDATE team_invitations SET tenant_id = $1 WHERE id = $2")
+        .bind(app.owner_tenant)
+        .bind(other_id as i32)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    // One answer for every invitation that is gone, so the route maps nothing.
+    for token in [
+        &accepted_token,
+        &withdrawn_token,
+        &expired_token,
+        &other_token,
+        &"unknown".to_string(),
+    ] {
+        let gone = preview(&app, CUSTOMER_HOST, token).await;
+        assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.raw);
+        assert_eq!(gone.body["code"], "invitation_not_found", "{}", gone.raw);
+    }
+
+    // The route lives on the customer hostname only.
+    let elsewhere = preview(&app, OWNER_HOST, &pending_token).await;
+    assert_eq!(elsewhere.status, StatusCode::NOT_FOUND, "{}", elsewhere.raw);
+}

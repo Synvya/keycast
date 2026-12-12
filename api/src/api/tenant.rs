@@ -130,6 +130,8 @@ fn is_customer_route(path: &str) -> bool {
             | "/customer/teams/remove"
             | "/customer/teams/invitations"
             | "/customer/teams/invitations/withdraw"
+            // Synvya: an invitation's preview from its link, no session (buyer_teams.rs).
+            | "/customer/teams/invitations/preview"
             | "/customer/teams/grant"
             // Synvya: the buyer's own display name (display_name.rs).
             | "/customer/display-name"

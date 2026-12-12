@@ -348,6 +348,19 @@ A buyer account is a team in the customer tenant with its own key. Members order
 | `POST /api/customer/confirmations/:token` | The member who asked for the change | — | `{ confirmation_id, action, confirmed_at }`. 404 `not_found` for another member's session, no session or an unknown token; 410 `confirmation_expired` for a used or expired one. See "Fresh confirmation" below |
 | `POST /api/customer/confirmations/:token/renew` | The member the expired link was sent to | — | 201 `{ confirmation_id, expires_at }`: a new confirmation bound to the same change, with its link mailed. 404 `not_found` as above; 409 `confirmation_unexpired` while the link still works; 409 `confirmation_used` once it was used, expired or not |
 
+**The invitation preview** (designed 2026-12-11, signed off by the owner 2026-12-11, built 2026-12-11 in `preview_team_invitation`, `api/src/api/http/buyer_teams.rs`; stores walks round 3, finding 46). Today the customer hostname has no preview, so the buyer app learns that an invitation was used, withdrawn or has expired only after the invitee signs in and accepts. The owner tenant's `/api/invitations/preview` stays closed here, because `is_customer_route` keeps the generic `/api/invitations/*` routes off the customer hostname.
+
+| Route | Who | Query | Answer |
+|---|---|---|---|
+| `GET /api/customer/teams/invitations/preview` | Anyone with the link; no session | `?token=` | `{ name, role, inviter_name, expires_at }`: the team's name, the buyer role, who invited, and when the link ends. 404 `invitation_not_found` for an unknown, accepted, withdrawn or expired invitation, or one of another tenant: one answer for every case |
+
+- The path is added to `is_customer_route`, with public CORS like the other customer routes.
+- It reads `TeamInvitationRepository::find_valid_by_token`, filters on the customer tenant and on a buyer role, as `accept_team_invitation` does, and changes nothing.
+- It names no email. The invitee's email stays out of an answer that needs no session.
+- The token is 32 random bytes, so the route maps nothing. It counts against the per-IP limit of the email routes, so a script cannot probe it fast.
+- `auth-identity`'s `BuyerTeamsClient` gets `previewInvitation(token)`. The buyer app's `/team-invitations` page reads it before sign-in and shows "This invitation was used, withdrawn or has expired." from the link alone (stage 190 of todo-stores.md).
+- Tests: a pending invitation answers its preview; an accepted, a withdrawn and an expired one answer 404 `invitation_not_found`; an owner-tenant token answers 404; the route answers 404 on the owner hostname.
+
 **Codes.** Every refusal of a `/api/customer/teams*` route carries a `code` beside `error`, in Keycast's flat body; the statuses are unchanged. The codes and their cases are the table "The codes of the buyer app's team routes" in [store-api-contract.md](https://github.com/Synvya/docs/blob/main/06-domains-and-services/specs/store-api-contract.md) §12.8. Two refusals the table does not list: 409 `invitation_pending` (invite, the email already has a pending invitation) and 429 `rate_limited` (invite). A server failure answers 500 `internal_error`. Each route answers 404 `not_found` on any hostname but the customer one. Code: the `Refusal` type in `api/src/api/http/buyer_teams.rs`, which maps the shared `ApiError` to the common codes; Keycast's `ApiError` and the admin routes are unchanged. The `last_admin` refusal keeps the message `last_admin` beside `code: "last_admin"`.
 
 The invitation routes are `list_team_invitations` and `withdraw_team_invitation` in `api/src/api/http/buyer_teams.rs`; the queries are `BuyerTeamRepository::list_pending_invitations` and `withdraw_invitation`. No migration: a withdrawal uses the existing `revoked_at` column, as the owner tenant's withdrawal does.
@@ -421,5 +434,14 @@ It prints one line per person (`removed <email>`, `kept <email>: on <n> teams`, 
 **The running service.** The command runs in its own process, so it cannot tell the running signer or the HTTP RPC cache. The people it removes are closed accounts, and the signer drops an authorization whose row is gone when it next reloads.
 
 **The walk.** `team-skills/scripts/b2b-walks.sh` runs it at the end of a run with `walk-*-<stamp>@example.test`, so it removes only that run's people.
+
+**The owner tenant's walk people** (designed 2026-12-11, signed off by the owner 2026-12-11, built 2026-12-11 in `api/src/test_staff.rs`; stage 197 (c) of todo-stores.md). The store walks invite staff in the owner tenant (`walk-manager@example.test`, `walk-manager-2@example.test`). They stay on the store's team after a round, so the purge above, which reads the customer tenant and keeps a team member, cannot remove them.
+
+- A second flag, `keycast --purge-test-staff <pattern> [--dry-run]`, acts on the owner tenant, the tenant of `ALLOWED_TENANT_DOMAINS` that is not `CUSTOMER_TENANT_DOMAIN`. It has the same refusals and the same pattern rule.
+- For each matching person, in email order: a person who is the last `admin` of a team is kept, and the line names the team, because the team would be left with no admin. Every other person is removed from each team first, with the owner team route's own removal (their grants on the team keys are revoked and `owner_team_events` logs `removed` with `by_support`, actor the server key of `SERVER_NSEC`). Then `UserRepository::delete_account` removes the person, in one transaction each. The command does not tell a running signer: a revoked grant leaves it when it next reloads the authorizations.
+- `ALLOWED_TENANT_DOMAINS` must name exactly one owner tenant; any other count is refused.
+- The lines are `removed <email>: from <n> teams`, `kept <email>: last admin of <team>`, or `would remove <email>`, then the counts.
+- The end of a store walks round runs it with `walk-*@example.test`. A seeded walk person on a team is not named `walk-*` and is kept by the pattern, not by the rule.
+- Tests: a matching manager on a store's team is removed from the team and then deleted, with a `removed` event; a matching last admin is kept; a person who does not match is untouched; `--dry-run` changes nothing; the customer tenant is never read.
 
 **Tests.** The pattern check accepts `walk-*@example.test` and refuses another domain, an uppercase letter, `%`, `_` and an empty local part; the pattern becomes a `LIKE` with `_` escaped. An integration test removes a matching closed person with their key and tokens, keeps a matching person who is on a team, leaves a person who does not match, and changes nothing under `--dry-run`.
