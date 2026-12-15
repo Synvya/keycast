@@ -70,6 +70,19 @@ pub trait EmailSender: Send + Sync {
         invite_url: &str,
     ) -> Result<(), String>;
 
+    /// Synvya. Tell a person an admin added to a team at once, because their email
+    /// already had an account. `sign_in_url` is the app's sign-in page; the
+    /// membership exists, so there is no token.
+    async fn send_team_added_email(
+        &self,
+        to_email: &str,
+        team_display_name: &str,
+        team_picture: Option<&str>,
+        inviter_label: &str,
+        role: &str,
+        sign_in_url: &str,
+    ) -> Result<(), String>;
+
     /// Send an email-link sign-in to a customer. `link` is the merchant's page with the
     /// token on it, and `merchant_name` is what the customer knows the merchant by.
     async fn send_magic_link_email(
@@ -410,6 +423,103 @@ fn team_invite_text(
          Expires: {expires_fmt}\n\n\
          Accept the invitation:\n{invite_url}\n\n\
          This invitation expires in 7 days. If you didn't expect this email, you can safely ignore it.\n",
+    )
+}
+
+// Synvya: the notice to a person an admin added to a team at once, because their
+// email already had an account. No token and no expiry: the membership exists.
+fn team_added_subject(team_display_name: &str) -> String {
+    format!("You were added to {} on Synvya", team_display_name)
+}
+
+fn team_added_html(
+    team_display_name: &str,
+    team_picture: Option<&str>,
+    inviter_label: &str,
+    recipient_email: &str,
+    role: &str,
+    sign_in_url: &str,
+) -> String {
+    let team_name_esc = html_escape(team_display_name);
+    let inviter_esc = html_escape(inviter_label);
+    let recipient_esc = html_escape(recipient_email);
+    let role_esc = html_escape(&title_case_role(role));
+    let url_esc = html_escape(sign_in_url);
+
+    let avatar_html = team_picture
+        .and_then(safe_http_url)
+        .map(|url| {
+            format!(
+                r#"<img src="{url}" alt="" width="72" height="72" style="width:72px; height:72px; border-radius:50%; object-fit:cover; display:block; margin:0 auto 16px;" />"#
+            )
+        })
+        .unwrap_or_default();
+
+    let label_td =
+        "padding:6px 12px 6px 0; color:#888; font-size:12px; font-weight:600; text-transform:uppercase; letter-spacing:0.5px; white-space:nowrap; vertical-align:top; width:72px;";
+    let value_td =
+        "padding:6px 0; color:#111; font-size:14px; word-break:break-all; vertical-align:top;";
+
+    format!(
+        r#"<!doctype html>
+<html>
+<body style="margin:0; padding:0; background:#f5f5f5; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; color:#111;">
+  <div style="max-width:520px; margin:0 auto; padding:32px 20px;">
+    <div style="text-align:center; margin-bottom:24px;">
+      <span style="color:#00B488; font-size:20px; font-weight:600; letter-spacing:0.2px;">Synvya</span>
+    </div>
+    <h2 style="text-align:center; margin:0 0 20px; font-size:20px; font-weight:600;">You were added to a team</h2>
+    <div style="background:#fff; border-radius:12px; padding:28px 24px; border:1px solid #ececec;">
+      <div style="text-align:center;">
+        {avatar_html}<div style="font-size:18px; font-weight:600; margin-bottom:20px;">{team_name_esc}</div>
+      </div>
+      <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="width:100%; border-collapse:collapse;">
+        <tr>
+          <td style="{label_td}">From</td>
+          <td style="{value_td}">{inviter_esc}</td>
+        </tr>
+        <tr>
+          <td style="{label_td}">To</td>
+          <td style="{value_td}">{recipient_esc}</td>
+        </tr>
+        <tr>
+          <td style="{label_td}">Role</td>
+          <td style="{value_td}">{role_esc}</td>
+        </tr>
+      </table>
+    </div>
+    <div style="margin:28px 0; text-align:center;">
+      <a ses:no-track href="{url_esc}" style="display:inline-block; background:#00B488; color:#fff; padding:14px 36px; text-decoration:none; border-radius:8px; font-weight:600; font-size:15px;">Sign in</a>
+    </div>
+    <p style="color:#666; font-size:13px; text-align:center; line-height:1.5; margin:0 8px;">
+      The team is in your account switcher after you sign in.
+    </p>
+    <p style="color:#999; font-size:12px; text-align:center; margin-top:28px;">
+      If you did not expect this email, ask {inviter_esc} about it.
+    </p>
+  </div>
+</body>
+</html>
+"#
+    )
+}
+
+fn team_added_text(
+    team_display_name: &str,
+    inviter_label: &str,
+    recipient_email: &str,
+    role: &str,
+    sign_in_url: &str,
+) -> String {
+    let role_tc = title_case_role(role);
+    format!(
+        "You were added to {team_display_name}\n\n\
+         From: {inviter_label}\n\
+         To:   {recipient_email}\n\
+         Role: {role_tc}\n\n\
+         Sign in:\n{sign_in_url}\n\n\
+         The team is in your account switcher after you sign in.\n\
+         If you did not expect this email, ask {inviter_label} about it.\n",
     )
 }
 
@@ -776,6 +886,47 @@ impl EmailSender for DevEmailSender {
         Ok(())
     }
 
+    async fn send_team_added_email(
+        &self,
+        to_email: &str,
+        team_display_name: &str,
+        team_picture: Option<&str>,
+        inviter_label: &str,
+        role: &str,
+        sign_in_url: &str,
+    ) -> Result<(), String> {
+        tracing::info!("");
+        tracing::info!("==================================================");
+        tracing::info!("  TEAM ADDED EMAIL");
+        tracing::info!("==================================================");
+        tracing::info!("  To: {}", to_email);
+        tracing::info!("  Team: {} (as {})", team_display_name, role);
+        tracing::info!("  Added by: {}", inviter_label);
+        tracing::info!("  Picture: {:?}", team_picture);
+        tracing::info!("");
+        tracing::info!("  Sign-in link:");
+        tracing::info!("  {}", sign_in_url);
+        tracing::info!("==================================================");
+        tracing::info!("");
+
+        // One line in the shape `make fetch-invite-link` reads.
+        eprintln!(
+            "\n\x1b[35m[DEV EMAIL]\x1b[0m Team added for {} to {}: \x1b[4m{}\x1b[0m\n",
+            to_email, team_display_name, sign_in_url
+        );
+
+        if let Ok(mut captured) = self.captured.lock() {
+            captured.push(CapturedEmail {
+                to: to_email.to_string(),
+                subject: team_added_subject(team_display_name),
+                verification_url: Some(sign_in_url.to_string()),
+                reset_url: None,
+            });
+        }
+
+        Ok(())
+    }
+
     fn get_captured_emails(&self) -> Vec<CapturedEmail> {
         self.captured
             .lock()
@@ -1065,6 +1216,34 @@ impl EmailSender for SendGridEmailSender {
 
         self.send_email(to_email, &subject, &html, &text).await
     }
+
+    async fn send_team_added_email(
+        &self,
+        to_email: &str,
+        team_display_name: &str,
+        team_picture: Option<&str>,
+        inviter_label: &str,
+        role: &str,
+        sign_in_url: &str,
+    ) -> Result<(), String> {
+        let subject = team_added_subject(team_display_name);
+        let html = team_added_html(
+            team_display_name,
+            team_picture,
+            inviter_label,
+            to_email,
+            role,
+            sign_in_url,
+        );
+        let text = team_added_text(
+            team_display_name,
+            inviter_label,
+            to_email,
+            role,
+            sign_in_url,
+        );
+        self.send_email(to_email, &subject, &html, &text).await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1309,6 +1488,34 @@ impl EmailSender for SesEmailSender {
 
         self.send_email(to_email, &subject, &html, &text).await
     }
+
+    async fn send_team_added_email(
+        &self,
+        to_email: &str,
+        team_display_name: &str,
+        team_picture: Option<&str>,
+        inviter_label: &str,
+        role: &str,
+        sign_in_url: &str,
+    ) -> Result<(), String> {
+        let subject = team_added_subject(team_display_name);
+        let html = team_added_html(
+            team_display_name,
+            team_picture,
+            inviter_label,
+            to_email,
+            role,
+            sign_in_url,
+        );
+        let text = team_added_text(
+            team_display_name,
+            inviter_label,
+            to_email,
+            role,
+            sign_in_url,
+        );
+        self.send_email(to_email, &subject, &html, &text).await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1435,6 +1642,27 @@ impl EmailService {
             )
             .await
     }
+
+    pub async fn send_team_added_email(
+        &self,
+        to_email: &str,
+        team_display_name: &str,
+        team_picture: Option<&str>,
+        inviter_label: &str,
+        role: &str,
+        sign_in_url: &str,
+    ) -> Result<(), String> {
+        self.inner
+            .send_team_added_email(
+                to_email,
+                team_display_name,
+                team_picture,
+                inviter_label,
+                role,
+                sign_in_url,
+            )
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -1497,6 +1725,72 @@ mod magic_link_email_tests {
 /// Synvya: every link in these emails carries a token. SES click tracking rewrites a link
 /// through its own redirect host unless the anchor has `ses:no-track`, and it applies
 /// whatever the account's default configuration set says, so each anchor opts out itself.
+/// Synvya: the notice to a person added to a team at once (team-invite-by-email.md).
+#[cfg(test)]
+mod team_added_email_tests {
+    use super::*;
+
+    const LINK: &str = "https://account.example.com/sign-in";
+
+    #[test]
+    fn test_email_names_the_team_the_role_and_the_admin() {
+        assert_eq!(
+            team_added_subject("Super Smoothies"),
+            "You were added to Super Smoothies on Synvya"
+        );
+        for body in [
+            team_added_html(
+                "Super Smoothies",
+                None,
+                "Ana",
+                "b@example.com",
+                "member",
+                LINK,
+            ),
+            team_added_text("Super Smoothies", "Ana", "b@example.com", "member", LINK),
+        ] {
+            assert!(body.contains("Super Smoothies"), "{body}");
+            assert!(body.contains("Ana"), "{body}");
+            assert!(body.contains("Member"), "{body}");
+            assert!(body.contains(LINK), "{body}");
+            // The membership exists: nothing to accept, nothing that expires.
+            assert!(!body.contains("expires"), "{body}");
+            assert!(!body.contains("Accept"), "{body}");
+        }
+    }
+
+    #[test]
+    fn test_html_escapes_the_team_name() {
+        let html = team_added_html("<b>X</b>", None, "Ana", "b@example.com", "admin", LINK);
+        assert!(!html.contains("<b>X</b>"));
+        assert!(html.contains("&lt;b&gt;X&lt;/b&gt;"));
+    }
+
+    #[tokio::test]
+    async fn test_dev_sender_captures_the_notice() {
+        let sender = DevEmailSender::new();
+        sender
+            .send_team_added_email(
+                "b@example.com",
+                "Super Smoothies",
+                None,
+                "Ana",
+                "member",
+                LINK,
+            )
+            .await
+            .unwrap();
+        let sent = sender.get_captured_emails();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to, "b@example.com");
+        assert_eq!(
+            sent[0].subject,
+            "You were added to Super Smoothies on Synvya"
+        );
+        assert_eq!(sent[0].verification_url.as_deref(), Some(LINK));
+    }
+}
+
 #[cfg(test)]
 mod no_track_tests {
     use super::*;
@@ -1523,6 +1817,7 @@ mod no_track_tests {
                 Utc::now(),
                 URL,
             ),
+            team_added_html("Kraft", None, "Ana", "a@example.com", "member", URL),
             delete_account_html(URL, "example.com"),
             confirmation_html(URL, "invite a member"),
             magic_link_html(URL, "example.com"),

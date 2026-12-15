@@ -714,6 +714,92 @@ pub struct PreviewQuery {
     pub token: String,
 }
 
+/// The base of the links a team email carries: the app the team lives in.
+fn invite_base_url() -> String {
+    std::env::var("INVITE_BASE_URL")
+        .or_else(|_| std::env::var("BASE_URL"))
+        .or_else(|_| std::env::var("APP_URL"))
+        .unwrap_or_else(|_| "http://localhost:5173".to_string())
+}
+
+/// What a team email says about the team and the admin who sent it.
+struct TeamEmailContext {
+    /// The admin's name as the invitation list shows it.
+    inviter_name: String,
+    /// The admin as the email shows them: display name, else email, else `inviter_name`.
+    inviter_label: String,
+    /// The team's kind-0 display name, else its handle.
+    team_display_name: String,
+    team_picture: Option<String>,
+}
+
+async fn team_email_context(
+    pool: &PgPool,
+    tenant_id: i64,
+    team_id: i32,
+    admin_pubkey: &str,
+) -> ApiResult<TeamEmailContext> {
+    let user_repo = UserRepository::new(pool.clone());
+    let team_repo = TeamRepository::new(pool.clone());
+    let inviter_name = resolve_display_name(pool, admin_pubkey, tenant_id).await;
+
+    // The admin's email is the most useful fallback when no display name exists.
+    let inviter_real_display: Option<String> =
+        sqlx::query_as::<_, (Option<String>, Option<String>)>(
+            "SELECT display_name, username FROM users WHERE pubkey = $1 AND tenant_id = $2",
+        )
+        .bind(admin_pubkey)
+        .bind(tenant_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|(dn, un)| {
+            dn.filter(|s| !s.is_empty())
+                .or_else(|| un.filter(|s| !s.is_empty()))
+        });
+    let inviter_email_opt = user_repo.get_email(admin_pubkey, tenant_id).await.ok();
+    let inviter_label = inviter_real_display
+        .or(inviter_email_opt)
+        .unwrap_or_else(|| inviter_name.clone());
+
+    let team = team_repo.find(tenant_id, team_id).await?;
+
+    // The team's primary stored key, for the kind-0 profile lookup.
+    let team_key_pubkey: Option<String> = sqlx::query_scalar(
+        "SELECT pubkey FROM stored_keys
+         WHERE tenant_id = $1 AND team_id = $2
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(tenant_id)
+    .bind(team_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::internal(format!("Failed to load team key: {}", e)))?;
+
+    // Best-effort kind-0 fetch so the email can show the team's real display
+    // name and avatar (same as the accept page). Falls back to the DB handle.
+    let profile = if let Some(ref pk) = team_key_pubkey {
+        let relays = keycast_core::types::authorization::Authorization::get_bunker_relays();
+        crate::nostr_profile::fetch_profile_metadata(pk, &relays).await
+    } else {
+        None
+    };
+    let team_display_name = profile
+        .as_ref()
+        .and_then(|p| p.display_name.clone())
+        .unwrap_or_else(|| team.name.clone());
+    let team_picture = profile.as_ref().and_then(|p| p.picture.clone());
+
+    Ok(TeamEmailContext {
+        inviter_name,
+        inviter_label,
+        team_display_name,
+        team_picture,
+    })
+}
+
 /// POST /api/teams/:id/invite
 /// Invite a user to a team by email. If the user already exists, add them immediately.
 /// Otherwise, create an invitation and send an email.
@@ -797,6 +883,38 @@ pub async fn invite_user(
                 },
             )
             .await?;
+
+            // Synvya: tell the person, since nothing else does (team-invite-by-email.md).
+            // Best effort: the membership is written either way.
+            match team_email_context(&pool, tenant_id, team_id, &user_pubkey_hex).await {
+                Ok(ctx) => {
+                    let sign_in_url = format!("{}/sign-in", invite_base_url());
+                    match crate::email_service::EmailService::new().await {
+                        Ok(email_service) => {
+                            if let Err(e) = email_service
+                                .send_team_added_email(
+                                    &email,
+                                    &ctx.team_display_name,
+                                    ctx.team_picture.as_deref(),
+                                    &ctx.inviter_label,
+                                    role_str,
+                                    &sign_in_url,
+                                )
+                                .await
+                            {
+                                tracing::error!(
+                                    "Failed to send team added email to {}: {}",
+                                    email,
+                                    e
+                                );
+                            }
+                        }
+                        Err(e) => tracing::error!("Failed to initialize email service: {}", e),
+                    }
+                }
+                Err(e) => tracing::error!("Team added email not sent to {}: {:?}", email, e),
+            }
+
             Ok(Json(InviteResponse::Added { member: team_user }))
         }
         None => {
@@ -838,67 +956,13 @@ pub async fn invite_user(
             )
             .await?;
 
-            // Resolve inviter display name (used for the list response regardless of email outcome)
-            let inviter_name = resolve_display_name(&pool, &user_pubkey_hex, tenant_id).await;
-
-            // For the email body we prefer a real display name → email → pubkey prefix.
-            // The admin's email is the most useful fallback when no kind-0 display name exists.
-            let inviter_real_display: Option<String> =
-                sqlx::query_as::<_, (Option<String>, Option<String>)>(
-                    "SELECT display_name, username FROM users WHERE pubkey = $1 AND tenant_id = $2",
-                )
-                .bind(&user_pubkey_hex)
-                .bind(tenant_id)
-                .fetch_optional(&pool)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|(dn, un)| {
-                    dn.filter(|s| !s.is_empty())
-                        .or_else(|| un.filter(|s| !s.is_empty()))
-                });
-            let inviter_email_opt = user_repo.get_email(&user_pubkey_hex, tenant_id).await.ok();
-            let inviter_label = inviter_real_display
-                .clone()
-                .or_else(|| inviter_email_opt.clone())
-                .unwrap_or_else(|| inviter_name.clone());
-
-            // Resolve team name
-            let team = team_repo.find(tenant_id, team_id).await?;
-
-            // Resolve team's primary stored key (used for kind-0 profile lookup).
-            let team_key_pubkey: Option<String> = sqlx::query_scalar(
-                "SELECT pubkey FROM stored_keys
-                 WHERE tenant_id = $1 AND team_id = $2
-                 ORDER BY id ASC
-                 LIMIT 1",
-            )
-            .bind(tenant_id)
-            .bind(team_id)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| ApiError::internal(format!("Failed to load team key: {}", e)))?;
-
-            // Best-effort kind-0 fetch so the email can show the team's real display
-            // name and avatar (same as the accept page). Falls back to the DB handle.
-            let profile = if let Some(ref pk) = team_key_pubkey {
-                let relays = keycast_core::types::authorization::Authorization::get_bunker_relays();
-                crate::nostr_profile::fetch_profile_metadata(pk, &relays).await
-            } else {
-                None
-            };
-            let team_display_name = profile
-                .as_ref()
-                .and_then(|p| p.display_name.clone())
-                .unwrap_or_else(|| team.name.clone());
-            let team_picture = profile.as_ref().and_then(|p| p.picture.clone());
-
-            // Build invite URL
-            let invite_base_url = std::env::var("INVITE_BASE_URL")
-                .or_else(|_| std::env::var("BASE_URL"))
-                .or_else(|_| std::env::var("APP_URL"))
-                .unwrap_or_else(|_| "http://localhost:5173".to_string());
-            let invite_url = format!("{}/accept-invite?token={}", invite_base_url, token);
+            let TeamEmailContext {
+                inviter_name,
+                inviter_label,
+                team_display_name,
+                team_picture,
+            } = team_email_context(&pool, tenant_id, team_id, &user_pubkey_hex).await?;
+            let invite_url = format!("{}/accept-invite?token={}", invite_base_url(), token);
 
             // Send invitation email
             match crate::email_service::EmailService::new().await {
