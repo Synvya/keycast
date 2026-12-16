@@ -1,8 +1,8 @@
 // ABOUTME: Fresh confirmations for the buyer team routes that change members or roles (BSP-14)
-// ABOUTME: A 428 with an emailed link, the confirm and renew routes, and the check of the
-// ABOUTME: request sent again
+// ABOUTME: A 428 with an emailed link, the confirm, renew and preview routes, and the check of
+// ABOUTME: the request sent again
 
-//! Synvya. Store API contract §14.2, §14.3 and §14.5 in the Synvya docs repo.
+//! Synvya. Store API contract §14.2, §14.3, §14.5 and §14.6 in the Synvya docs repo.
 //!
 //! A route that needs a confirmation calls [`require_confirmation`] once its caller is known to
 //! be allowed to make the change. Without a usable confirmation it answers 428
@@ -10,7 +10,9 @@
 //! buyer app, which calls [`confirm`] with the member's session, then sends the same request again
 //! with `X-Synvya-Confirmation: <confirmation_id>`. The confirmation is bound to the method, path
 //! and body of that one request, expires 10 minutes after it is made, and is used once. A member
-//! whose link expired asks [`renew`] for a new one bound to the same change.
+//! whose link expired asks [`renew`] for a new one bound to the same change. Before sign-in, the
+//! page reads [`preview`] with no session: the action, the member's email masked, and whether
+//! the link is open, used or expired.
 
 use super::auth::app_url_is_allowed;
 use super::routes::AuthState;
@@ -503,6 +505,136 @@ pub async fn renew(
     })
 }
 
+/// An email with only the first letter of its local part shown: `e***@example.com`. The whole
+/// domain stays, so the reader can tell which of their addresses to sign in with.
+pub fn mask_email(email: &str) -> String {
+    let email = email.trim();
+    match email.rsplit_once('@') {
+        Some((local, domain)) => {
+            let first = local.chars().next().map(String::from).unwrap_or_default();
+            format!("{first}***@{domain}")
+        }
+        None => "***".to_string(),
+    }
+}
+
+/// Where a confirmation link stands. Used wins over expired, as at renewal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    Open,
+    Used,
+    Expired,
+}
+
+impl LinkState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinkState::Open => "open",
+            LinkState::Used => "used",
+            LinkState::Expired => "expired",
+        }
+    }
+}
+
+/// What a confirmation link is, read before sign-in.
+#[derive(Debug)]
+pub struct Preview {
+    pub action: String,
+    pub member_email: String,
+    pub state: LinkState,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// The preview of the link `token` on this tenant, or `None` for an unknown token or a member
+/// with no email. It only reads: the row is not confirmed, spent or renewed.
+pub async fn preview_confirmation(
+    pool: &PgPool,
+    tenant_id: i64,
+    token: &str,
+) -> ApiResult<Option<Preview>> {
+    if token.is_empty() || token.len() > MAX_ID_LENGTH {
+        return Ok(None);
+    }
+    type Row = (String, String, DateTime<Utc>, Option<DateTime<Utc>>);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT member_pubkey, action, expires_at, confirmed_at
+         FROM fresh_confirmations WHERE token_hash = $1 AND tenant_id = $2",
+    )
+    .bind(token_hash(token))
+    .bind(tenant_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((member, action, expires_at, confirmed_at)) = row else {
+        return Ok(None);
+    };
+    let email = match UserRepository::new(pool.clone())
+        .get_email(member.trim(), tenant_id)
+        .await
+    {
+        Ok(email) if !email.trim().is_empty() => email,
+        Ok(_) => return Ok(None),
+        Err(e) => {
+            tracing::warn!("Confirmation preview: no email for the member: {}", e);
+            return Ok(None);
+        }
+    };
+    let state = if confirmed_at.is_some() {
+        LinkState::Used
+    } else if expires_at <= Utc::now() {
+        LinkState::Expired
+    } else {
+        LinkState::Open
+    };
+    Ok(Some(Preview {
+        action,
+        member_email: mask_email(&email),
+        state,
+        expires_at,
+    }))
+}
+
+/// GET /api/customer/confirmations/{token}/preview - what a confirmation link is, read by the
+/// page before the member signs in. No session. 200 with the action, the member's email masked,
+/// the state and the expiry; 404 `not_found` for an unknown token. Counts against the per-IP
+/// limit before the lookup, so a refusal says nothing about the token.
+pub async fn preview(
+    tenant: TenantExtractor,
+    State(auth_state): State<AuthState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> ApiResult<Response> {
+    if !tenant.0.is_customer_tenant() {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    let tenant_id = tenant.0.id;
+    let redis = crate::rate_limit::shared_redis();
+    if !crate::rate_limit::allow_request(redis, "confirmation_preview", tenant_id, &headers, None)
+        .await
+    {
+        return Ok(error_body(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many requests. Please try again later.",
+        ));
+    }
+    let Some(preview) = preview_confirmation(&auth_state.state.db, tenant_id, &token).await? else {
+        return Ok(error_body(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Confirmation not found",
+        ));
+    };
+    Ok(Json(json!({
+        "action": preview.action,
+        "member_email": preview.member_email,
+        "state": preview.state.as_str(),
+        "expires_at": preview
+            .expires_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    }))
+    .into_response())
+}
+
 /// Shorthand for the routes: the request's body parsed as JSON, or a 400.
 pub fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
     serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("Invalid body: {e}")))
@@ -532,6 +664,18 @@ mod tests {
             base,
             request_digest("POST", "/api/customer/teams/role", b"{\"role\":\"admin\"}")
         );
+    }
+
+    #[test]
+    fn a_masked_email_keeps_the_first_letter_and_the_domain() {
+        assert_eq!(
+            mask_email("elena@wildflour.invalid"),
+            "e***@wildflour.invalid"
+        );
+        assert_eq!(mask_email(" x@a.example "), "x***@a.example");
+        assert_eq!(mask_email("@a.example"), "***@a.example");
+        assert_eq!(mask_email("not-an-email"), "***");
+        assert_eq!(mask_email("é.lan@ex.example"), "é***@ex.example");
     }
 
     #[test]

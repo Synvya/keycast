@@ -354,6 +354,59 @@ async fn test_each_endpoint_refuses_at_its_limits_and_accepts_after_the_window()
         );
     }
 
+    // A confirmation link's preview has no email, so only the per-IP limit applies. It counts
+    // before the lookup: an unknown token is refused like a real one.
+    let customer_host = "customers.rate-limit.example.com";
+    std::env::set_var("CUSTOMER_TENANT_DOMAIN", customer_host);
+    let customer = sqlx::query_as::<_, Tenant>(
+        "INSERT INTO tenants (domain, name, created_at, updated_at)
+         VALUES ($1, $1, NOW(), NOW())
+         ON CONFLICT (domain) DO UPDATE SET updated_at = tenants.updated_at
+         RETURNING id, domain, name, settings, created_at, updated_at",
+    )
+    .bind(customer_host)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let customer_id = customer.id;
+    get_tenant_cache()
+        .unwrap()
+        .insert(customer_host.to_string(), Arc::new(customer))
+        .await;
+    let preview = |ip: IpAddr| {
+        let router = router.clone();
+        async move {
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri("/api/customer/confirmations/no-such-token/preview")
+                .header(header::HOST, customer_host)
+                .header("x-forwarded-for", ip.to_string())
+                .body(Body::empty())
+                .unwrap();
+            router.oneshot(request).await.unwrap().status()
+        }
+    };
+    let ip = unique_ip();
+    for attempt in 1..=IP_LIMIT {
+        assert_eq!(
+            preview(ip).await,
+            StatusCode::NOT_FOUND,
+            "confirmation_preview IP attempt {attempt}"
+        );
+    }
+    assert_eq!(
+        preview(ip).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "confirmation_preview should refuse past the IP limit"
+    );
+    assert_eq!(preview(unique_ip()).await, StatusCode::NOT_FOUND);
+    redis
+        .del(&ip_limit_key("confirmation_preview", customer_id, ip))
+        .await
+        .unwrap();
+    assert_eq!(preview(ip).await, StatusCode::NOT_FOUND);
+    std::env::remove_var("CUSTOMER_TENANT_DOMAIN");
+
     std::env::remove_var("RATE_LIMIT_IP_PER_HOUR");
 }
 

@@ -104,10 +104,13 @@ fn request_domain(parts: &Parts) -> Option<String> {
 
 /// The API routes that exist on the customer tenant's hostname.
 fn is_customer_route(path: &str) -> bool {
-    // Synvya: a fresh confirmation's link token, one path segment, and its renewal under it
-    // (store API contract §14.5).
+    // Synvya: a fresh confirmation's link token, one path segment, and its renewal and preview
+    // under it (store API contract §14.5 and §14.6).
     if let Some(rest) = path.strip_prefix("/customer/confirmations/") {
-        let token = rest.strip_suffix("/renew").unwrap_or(rest);
+        let token = rest
+            .strip_suffix("/renew")
+            .or_else(|| rest.strip_suffix("/preview"))
+            .unwrap_or(rest);
         return !token.is_empty() && !token.contains('/');
     }
     matches!(
@@ -130,6 +133,8 @@ fn is_customer_route(path: &str) -> bool {
             | "/customer/teams/remove"
             | "/customer/teams/invitations"
             | "/customer/teams/invitations/withdraw"
+            // Synvya: an invitation's preview from its link, no session (buyer_teams.rs).
+            | "/customer/teams/invitations/preview"
             | "/customer/teams/grant"
             // Synvya: the buyer's own display name (display_name.rs).
             | "/customer/display-name"

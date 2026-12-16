@@ -114,6 +114,11 @@ pub fn api_routes(
             "/customer/teams/invitations/withdraw",
             post(buyer_teams::withdraw_team_invitation),
         )
+        // Synvya: what an invitation is, from its link, before sign-in (no session).
+        .route(
+            "/customer/teams/invitations/preview",
+            get(buyer_teams::preview_team_invitation),
+        )
         // Synvya: the member confirms a team change that answered 428 (store API contract §14.5).
         .route(
             "/customer/confirmations/:token",
@@ -123,6 +128,11 @@ pub fn api_routes(
         .route(
             "/customer/confirmations/:token/renew",
             post(confirmations::renew),
+        )
+        // Synvya: what a confirmation link is, before sign-in, with no session (§14.6).
+        .route(
+            "/customer/confirmations/:token/preview",
+            get(confirmations::preview),
         )
         .route(
             "/customer/teams/grant",

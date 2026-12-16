@@ -878,6 +878,85 @@ pub async fn list_team_invitations(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct PreviewInvitationQuery {
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PreviewInvitationResponse {
+    pub name: String,
+    pub role: String,
+    pub inviter_name: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// GET /api/customer/teams/invitations/preview?token= - what a buyer team invitation is, read
+/// from its link before the invitee signs in. No session. One 404 `invitation_not_found` for an
+/// unknown, accepted, withdrawn or expired invitation, or another tenant's, so the answer maps
+/// nothing. It names no email, and counts against the per-IP limit of the email routes.
+pub async fn preview_team_invitation(
+    tenant: TenantExtractor,
+    State(auth_state): State<AuthState>,
+    headers: HeaderMap,
+    Query(query): Query<PreviewInvitationQuery>,
+) -> Refused<Response> {
+    if !tenant.0.is_customer_tenant() {
+        return Err(Refusal::other_tenant());
+    }
+    let tenant_id = tenant.0.id;
+    let pool = &auth_state.state.db;
+    let redis = crate::rate_limit::shared_redis();
+    if !crate::rate_limit::allow_request(
+        redis,
+        "team_invitation_preview",
+        tenant_id,
+        &headers,
+        None,
+    )
+    .await
+    {
+        return Err(ApiError::TooManyRequests.into());
+    }
+    let not_found = || Refusal::invitation_not_found("Invitation not found or expired");
+    let token = query.token.as_deref().unwrap_or("");
+    if token.is_empty() || token.len() > 200 {
+        return Err(not_found());
+    }
+    let invitation = TeamInvitationRepository::new(pool.clone())
+        .find_valid_by_token(token)
+        .await?
+        .filter(|invitation| invitation.tenant_id == tenant_id)
+        .ok_or_else(not_found)?;
+    parse_buyer_role(&invitation.role).map_err(|_| not_found())?;
+    let name: Option<String> =
+        sqlx::query_scalar("SELECT name FROM teams WHERE id = $1 AND tenant_id = $2")
+            .bind(invitation.team_id)
+            .bind(tenant_id)
+            .fetch_optional(pool)
+            .await?;
+    let name = name.ok_or_else(not_found)?;
+    // The invitee reads the name: the inviter's set name, else their email, else a key prefix.
+    let inviter_name =
+        match super::teams::resolve_set_name(pool, &invitation.invited_by, tenant_id).await {
+            Some(set) => set,
+            None => match UserRepository::new(pool.clone())
+                .get_email(&invitation.invited_by, tenant_id)
+                .await
+            {
+                Ok(email) if !email.is_empty() => email,
+                _ => super::teams::pubkey_prefix(&invitation.invited_by),
+            },
+        };
+    Ok(Json(PreviewInvitationResponse {
+        name,
+        role: invitation.role,
+        inviter_name,
+        expires_at: invitation.expires_at,
+    })
+    .into_response())
+}
+
+#[derive(Debug, Deserialize)]
 pub struct WithdrawInvitationRequest {
     pub team_pubkey: String,
     pub invitation_id: i32,
